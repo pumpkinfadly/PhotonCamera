@@ -144,9 +144,9 @@ import com.hinnka.mycamera.frame.FrameInfo
 import com.hinnka.mycamera.gallery.PhotoSavePath
 import com.hinnka.mycamera.gallery.HeicExportEncoder
 import com.hinnka.mycamera.gallery.Jpeg444ExportEncoder
-import com.hinnka.mycamera.lut.creator.OpenAIApiClient
 import com.hinnka.mycamera.ml.DepthModelDownloadState
 import com.hinnka.mycamera.ml.DepthModelManager
+import com.hinnka.mycamera.ml.HfModelSource
 import com.hinnka.mycamera.raw.RawCfaCorrection
 import com.hinnka.mycamera.raw.RawSharpeningDefaults
 import com.hinnka.mycamera.raw.RawDenoiseDefaults
@@ -177,6 +177,7 @@ import com.hinnka.mycamera.ui.components.rememberBackgroundPainter
 import com.hinnka.mycamera.update.AppUpdateManager
 import com.hinnka.mycamera.utils.DeviceUtil
 import com.hinnka.mycamera.viewmodel.CameraViewModel
+import com.hinnka.mycamera.video.VideoInputMode
 import com.hinnka.mycamera.video.VideoRecordingPath
 import com.hinnka.mycamera.video.VideoStabilizationMode
 import java.io.File
@@ -195,7 +196,6 @@ private enum class SettingsPage {
     PHANTOM,
     INTERFACE,
     CONTENT_MANAGEMENT,
-    AI_SERVICE,
     SYSTEM_CONTROL,
     DATA_MAINTENANCE,
     HELP_ABOUT
@@ -346,6 +346,7 @@ fun SettingsScreen(
     var edgeLevel by rememberPreference(UserPreferences::edgeLevel)
     val retainCaptureSettings by preferenceValue { it.retainCaptureSettings }
     var videoNrLevel by rememberPreference(UserPreferences::videoNrLevel)
+    var videoInputMode by rememberPreference(UserPreferences::videoInputMode)
     var videoEdgeLevel by rememberPreference(UserPreferences::videoEdgeLevel)
     val vendorCaptureSettingsByLens by preferenceValue { it.vendorCaptureSettingsByLens }
     val customVendorKeySettings by preferenceValue { it.customVendorKeySettings }
@@ -397,11 +398,6 @@ fun SettingsScreen(
     val videoLutId by preferenceValue { it.videoLutId }
     var videoLensLockEnabled by rememberPreference(UserPreferences::videoLensLockEnabled)
     var videoWhiteBalanceLockEnabled by rememberPreference(UserPreferences::videoWhiteBalanceLockEnabled)
-    val openAIApiKey by preferenceValue { it.openAIApiKey }
-    val openAIUrl by preferenceValue { it.openAIBaseUrl }
-    val openAIModel by preferenceValue { it.openAIModel }
-    val availableOpenAIModels by viewModel.availableOpenAIModels.collectAsState()
-    val isFetchingAIModels by viewModel.isFetchingAIModels.collectAsState()
     var phantomSaveAsNew by rememberPreference(UserPreferences::phantomSaveAsNew)
     val phantomFrameId by preferenceValue { it.phantomFrameId }
     val defaultVirtualAperture by preferenceValue { it.defaultVirtualAperture }
@@ -579,11 +575,6 @@ fun SettingsScreen(
     val isDepthModelInstalled = DepthModelManager.isInstalled(context)
     var showDepthModelDownloadDialog by remember { mutableStateOf(false) }
     var pendingDefaultVirtualAperture by remember { mutableStateOf<Float?>(null) }
-    val depthModelImportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        uri?.let { DepthModelManager.importModel(context, it) }
-    }
 
     LaunchedEffect(depthModelState, pendingDefaultVirtualAperture) {
         val pendingAperture = pendingDefaultVirtualAperture
@@ -794,8 +785,6 @@ fun SettingsScreen(
 
     // 日志查看器弹窗状态
     var showLogViewerDialog by remember { mutableStateOf(false) }
-    var showCustomAIModelDialog by remember { mutableStateOf(false) }
-    var customAIModelValue by remember { mutableStateOf("") }
     var showGhostPermissionDialog by remember { mutableStateOf(false) }
     var isGhostPermissionFlowActive by remember { mutableStateOf(false) }
     var isCheckingUpdate by remember { mutableStateOf(false) }
@@ -879,10 +868,12 @@ fun SettingsScreen(
     }
 
     if (showDepthModelDownloadDialog) {
+        var depthModelSource by remember { mutableStateOf(HfModelSource.preferred(context)) }
         DepthModelDownloadDialog(
+            source = depthModelSource,
+            onSourceChange = { depthModelSource = it },
             state = depthModelState,
-            onDownload = { DepthModelManager.download(context) },
-            onImport = { depthModelImportLauncher.launch(arrayOf("*/*")) },
+            onDownload = { DepthModelManager.download(context, depthModelSource) },
             onDismiss = {
                 showDepthModelDownloadDialog = false
                 pendingDefaultVirtualAperture = null
@@ -1020,7 +1011,6 @@ fun SettingsScreen(
         SettingsPage.PHANTOM -> stringResource(R.string.phantom)
         SettingsPage.INTERFACE -> stringResource(R.string.settings_section_interface)
         SettingsPage.CONTENT_MANAGEMENT -> stringResource(R.string.settings_section_management)
-        SettingsPage.AI_SERVICE -> stringResource(R.string.ai_service)
         SettingsPage.SYSTEM_CONTROL -> stringResource(R.string.settings_section_system_control)
         SettingsPage.DATA_MAINTENANCE -> stringResource(R.string.settings_section_data_maintenance)
         SettingsPage.HELP_ABOUT -> stringResource(R.string.settings_section_help_about)
@@ -1163,6 +1153,7 @@ fun SettingsScreen(
                             color = Color.White.copy(alpha = 0.1f),
                             modifier = Modifier.padding(vertical = 8.dp)
                         )
+
 
                         SwitchSettingItem(
                             title = stringResource(
@@ -1601,6 +1592,15 @@ fun SettingsScreen(
                 }
 
                 SettingsPage.VIDEO -> {
+                    val videoSettingsEnabled = !state.videoRecordingState.isRecording &&
+                        !state.videoRecordingState.isProcessing
+                    val eisRequiresYuv = userPreferences.videoStabilizationMode ==
+                        VideoStabilizationMode.ENHANCED
+                    val usesYuvInput = userPreferences.effectiveVideoInputMode == VideoInputMode.YUV
+                    val videoInputLabels = listOf(
+                        VideoInputMode.OES to stringResource(R.string.settings_video_input_oes),
+                        VideoInputMode.YUV to stringResource(R.string.settings_video_input_yuv),
+                    )
                     val stabilizationModes = state.videoCapabilities
                         .availableStabilizationModes
                         .ifEmpty {
@@ -1629,18 +1629,46 @@ fun SettingsScreen(
                         title = stringResource(R.string.settings_section_video),
                         showTitle = false
                     ) {
+                        DropdownSettingItem(
+                            title = stringResource(R.string.settings_video_input_mode),
+                            description = stringResource(
+                                if (eisRequiresYuv) R.string.settings_video_input_eis_required
+                                else R.string.settings_video_input_mode_description
+                            ),
+                            value = videoInputLabels.first {
+                                it.first == userPreferences.effectiveVideoInputMode
+                            }.second,
+                            options = videoInputLabels.map { it.second },
+                            isLoading = false,
+                            onExpanded = {},
+                            onOptionSelected = { selectedLabel ->
+                                videoInputLabels.firstOrNull { it.second == selectedLabel }
+                                    ?.first?.let { videoInputMode = it }
+                            },
+                            enabled = videoSettingsEnabled && !eisRequiresYuv,
+                        )
+
+                        HorizontalDivider(
+                            color = Color.White.copy(alpha = 0.1f),
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
+
                         QualityLevelSetting(
                             title = stringResource(R.string.settings_nr_level),
-                            description = stringResource(R.string.settings_video_nr_level_description),
+                            description = stringResource(
+                                if (usesYuvInput) R.string.settings_video_nr_yuv_description
+                                else R.string.settings_video_nr_level_description
+                            ),
                             levels = listOf(
                                 NoiseReductionLevel.OFF to stringResource(R.string.settings_nr_level_off),
                                 NoiseReductionLevel.FAST to stringResource(R.string.settings_nr_level_fast),
                                 NoiseReductionLevel.HIGH_QUALITY to stringResource(R.string.settings_nr_level_high_quality),
                                 NoiseReductionLevel.ZERO_SHUTTER_LAG to stringResource(R.string.settings_nr_level_zsl),
                                 NoiseReductionLevel.MINIMAL to stringResource(R.string.settings_nr_level_minimal)
-                            ),
-                            currentLevel = videoNrLevel,
-                            onLevelSelected = { videoNrLevel = it }
+                            ).filterNot { usesYuvInput && it.first == NoiseReductionLevel.HIGH_QUALITY },
+                            currentLevel = userPreferences.effectiveVideoNrLevel,
+                            onLevelSelected = { videoNrLevel = it },
+                            enabled = videoSettingsEnabled,
                         )
 
                         HorizontalDivider(
@@ -1658,7 +1686,8 @@ fun SettingsScreen(
                                 3 to stringResource(R.string.settings_nr_level_zsl)
                             ),
                             currentLevel = videoEdgeLevel,
-                            onLevelSelected = { videoEdgeLevel = it }
+                            onLevelSelected = { videoEdgeLevel = it },
+                            enabled = videoSettingsEnabled,
                         )
 
                         HorizontalDivider(
@@ -1680,6 +1709,7 @@ fun SettingsScreen(
                                     ?.first
                                     ?.let(viewModel::setVideoStabilizationMode)
                             },
+                            enabled = videoSettingsEnabled,
                         )
 
                         if (DeviceUtil.isOppo) {
@@ -1693,11 +1723,13 @@ fun SettingsScreen(
                                     R.string.settings_oppo_super_stabilization
                                 ),
                                 description = stringResource(
-                                    R.string.settings_oppo_super_stabilization_description
+                                    if (usesYuvInput) R.string.settings_oppo_super_stabilization_yuv_disabled
+                                    else R.string.settings_oppo_super_stabilization_description
                                 ),
-                                checked = userPreferences.oppoSuperStabilizationEnabled,
+                                checked = userPreferences.effectiveOppoSuperStabilizationEnabled,
                                 onCheckedChange =
                                     viewModel::setOppoSuperStabilizationEnabled,
+                                enabled = videoSettingsEnabled && !usesYuvInput,
                             )
                         }
 
@@ -2707,58 +2739,6 @@ fun SettingsScreen(
                     }
                 }
 
-                SettingsPage.AI_SERVICE -> {
-                    // AI 服务设置
-                    SettingsSection(
-                        title = stringResource(R.string.ai_service),
-                        showTitle = false
-                    ) {
-                        TextInputSettingItem(
-                            title = stringResource(R.string.settings_openai_api_key),
-                            description = stringResource(R.string.settings_openai_api_key_desc),
-                            value = openAIApiKey ?: "",
-                            onValueChange = { preferencesRepository.updateAsync { this.openAIApiKey = it } },
-                            isSecret = true,
-                        )
-
-                        HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.1f),
-                            modifier = Modifier.padding(vertical = 8.dp)
-                        )
-
-                        TextInputSettingItem(
-                            title = stringResource(R.string.settings_openai_base_url),
-                            description = stringResource(R.string.settings_openai_base_url_desc),
-                            value = openAIUrl ?: OpenAIApiClient.DEFAULT_API_URL,
-                            onValueChange = { preferencesRepository.updateAsync { this.openAIBaseUrl = it } }
-                        )
-
-                        HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.1f),
-                            modifier = Modifier.padding(vertical = 8.dp)
-                        )
-
-                        val customModelLabel = stringResource(R.string.settings_ai_model_custom)
-                        DropdownSettingItem(
-                            title = stringResource(R.string.settings_ai_model),
-                            description = stringResource(R.string.settings_ai_model_desc),
-                            value = openAIModel ?: OpenAIApiClient.DEFAULT_MODEL,
-                            options = availableOpenAIModels + customModelLabel,
-                            isLoading = isFetchingAIModels,
-                            enabled = !openAIApiKey.isNullOrBlank(),
-                            onExpanded = { viewModel.fetchAvailableAIModels() },
-                            onOptionSelected = {
-                                if (it == customModelLabel) {
-                                    customAIModelValue = openAIModel ?: ""
-                                    showCustomAIModelDialog = true
-                                } else {
-                                    preferencesRepository.updateAsync { this.openAIModel = it }
-                                }
-                            }
-                        )
-                    }
-                }
-
                 SettingsPage.SYSTEM_CONTROL -> {
                     // 系统与控制
                     SettingsSection(
@@ -3095,52 +3075,6 @@ fun SettingsScreen(
         )
     }
 
-    if (showCustomAIModelDialog) {
-        AlertDialog(
-            onDismissRequest = { showCustomAIModelDialog = false },
-            title = { Text(text = stringResource(R.string.settings_ai_model_custom_dialog_title)) },
-            text = {
-                Column {
-                    Text(
-                        text = stringResource(R.string.settings_ai_model_custom_dialog_desc),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White.copy(alpha = 0.7f)
-                    )
-                    Spacer(modifier = Modifier.height(16.dp))
-                    androidx.compose.material3.OutlinedTextField(
-                        value = customAIModelValue,
-                        onValueChange = { customAIModelValue = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White,
-                            focusedBorderColor = AccentColor,
-                            unfocusedBorderColor = Color.White.copy(alpha = 0.2f)
-                        )
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        if (customAIModelValue.isNotBlank()) {
-                            preferencesRepository.updateAsync { this.openAIModel = customAIModelValue.trim() }
-                        }
-                        showCustomAIModelDialog = false
-                    }
-                ) {
-                    Text(stringResource(R.string.confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCustomAIModelDialog = false }) {
-                    Text(stringResource(R.string.cancel))
-                }
-            }
-        )
-    }
-
     if (showAddIszLensDialog) {
         AddIszLensDialog(
             availableCameras = state.availableCameras,
@@ -3335,18 +3269,6 @@ private fun SettingsCategoryOverview(
                 stringResource(R.string.settings_preset_management)
             ).joinToString(" · "),
             onClick = { onPageSelected(SettingsPage.CONTENT_MANAGEMENT) }
-        )
-
-        SettingsCategoryDivider()
-
-        NavigationSettingItem(
-            title = stringResource(R.string.ai_service),
-            description = listOf(
-                stringResource(R.string.settings_openai_api_key),
-                stringResource(R.string.settings_openai_base_url),
-                stringResource(R.string.settings_ai_model)
-            ).joinToString(" · "),
-            onClick = { onPageSelected(SettingsPage.AI_SERVICE) }
         )
 
         SettingsCategoryDivider()
@@ -4012,7 +3934,7 @@ fun DropdownSettingItem(
             )
 
             DropdownMenu(
-                expanded = expanded,
+                expanded = expanded && enabled,
                 onDismissRequest = { expanded = false },
                 modifier = Modifier.background(Color(0xFF2C2C2E))
             ) {
@@ -5565,14 +5487,15 @@ fun <T> QualityLevelSetting(
     levels: List<Pair<T, String>>,
     currentLevel: T,
     onLevelSelected: (T) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
 
     Column(modifier = modifier.fillMaxWidth()) {
         if (title != null) {
             Text(
                 text = title,
-                color = Color.White,
+                color = Color.White.copy(alpha = if (enabled) 1f else 0.38f),
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Normal,
                 modifier = Modifier.padding(bottom = 4.dp)
@@ -5581,7 +5504,7 @@ fun <T> QualityLevelSetting(
         if (description != null) {
             Text(
                 text = description,
-                color = Color.White.copy(alpha = 0.6f),
+                color = Color.White.copy(alpha = if (enabled) 0.6f else 0.38f),
                 fontSize = 13.sp,
                 lineHeight = 18.sp,
                 modifier = Modifier.padding(bottom = 12.dp)
@@ -5600,14 +5523,16 @@ fun <T> QualityLevelSetting(
                         .height(36.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(
-                            if (isSelected) AccentColor else Color.White.copy(alpha = 0.1f)
+                            if (isSelected) AccentColor.copy(alpha = if (enabled) 1f else 0.38f)
+                            else Color.White.copy(alpha = if (enabled) 0.1f else 0.04f)
                         )
-                        .clickable { onLevelSelected(level) },
+                        .clickable(enabled = enabled) { onLevelSelected(level) },
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = label,
-                        color = if (isSelected) OnAccentColor else Color.White,
+                        color = (if (isSelected) OnAccentColor else Color.White)
+                            .copy(alpha = if (enabled) 1f else 0.38f),
                         fontSize = 12.sp,
                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                         textAlign = TextAlign.Center,

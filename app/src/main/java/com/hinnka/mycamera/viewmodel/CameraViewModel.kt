@@ -44,7 +44,6 @@ import com.hinnka.mycamera.lut.LutConfig
 import com.hinnka.mycamera.lut.LutConverter
 import com.hinnka.mycamera.lut.LutInfo
 import com.hinnka.mycamera.lut.creator.LutGenerator
-import com.hinnka.mycamera.lut.creator.OpenAIApiClient
 import com.hinnka.mycamera.lut.film.FilmLutFactory
 import com.hinnka.mycamera.model.Film
 import java.io.ByteArrayOutputStream
@@ -54,6 +53,7 @@ import com.hinnka.mycamera.model.LutSelectorMode
 import com.hinnka.mycamera.model.RecipeParam
 import com.hinnka.mycamera.model.SafeImage
 import com.hinnka.mycamera.model.toEffectParams
+import com.hinnka.mycamera.model.withoutIndependentEffects
 import com.hinnka.mycamera.ml.DepthModelManager
 import com.hinnka.mycamera.phantom.PhantomWidgetProvider
 import com.hinnka.mycamera.preview.EyeFocusPreviewFrame
@@ -228,7 +228,7 @@ internal data class CaptureDenoiseStrengths(
  * RAW captures take the RAWmax luma / chroma strengths from the settings. A merge bakes them into
  * its default denoise before the DNG is written, so its editable strengths start at 0; a single
  * frame has no default denoise, so the same strengths become its editable initial values and the
- * user-adjustment denoise applies them (docs/photon-multiscale-denoise.md §10.3).
+ * user-adjustment denoise applies them: MGC USER_ADJUSTMENT pass.
  */
 internal fun resolveCaptureDenoiseStrengths(
     isRawCapture: Boolean,
@@ -247,10 +247,6 @@ internal fun resolveCaptureDenoiseStrengths(
     } else {
         CaptureDenoiseStrengths(editableLuma = luma, editableChroma = chroma, bakedLuma = null, bakedChroma = null)
     }
-}
-
-private fun ColorRecipeParams.withoutIndependentEffects(): ColorRecipeParams {
-    return EffectParams.DEFAULT.applyTo(this)
 }
 
 private data class PresetMatchSnapshot(
@@ -566,7 +562,8 @@ private data class CameraFeatureUpdate(
     val droMode: SettingValue<String>? = null,
     val rawBaselineLutId: SettingValue<String?>? = null,
     val activePresetId: SettingValue<String?>? = null,
-    val useMultipleExposure: SettingValue<Boolean>? = null
+    val useMultipleExposure: SettingValue<Boolean>? = null,
+    val nightVision: SettingValue<Boolean>? = null
 )
 
 /**
@@ -636,6 +633,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     val state: StateFlow<CameraState> = cameraController.state
     val livePhotoRecorder get() = cameraController.livePhotoRecorder
     val realtimeStabilizationCoordinator get() = cameraController.realtimeStabilizationCoordinator
+    val previewYuvChannel get() = cameraController.previewYuvChannel
+    val sharedEisRgbFrames get() = cameraController.sharedEisRgbFrames
     val isAlgorithmicStabilizationSupported: Boolean
         get() = cameraController.realtimeStabilizationCoordinator.isGyroscopeAvailable
 
@@ -1005,8 +1004,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         var desiredUseRawMax = prefs.useRawMax
         var desiredUseMultipleExposure = prefs.useMultipleExposure
         var desiredRawRenderingEngine = prefs.rawRenderingEngine
+        var desiredNightVision = prefs.nightVisionMode
 
         update.useRaw?.let { desiredUseRaw = it.value }
+        update.nightVision?.let { desiredNightVision = it.value }
         update.useJpgMax?.let { desiredUseJpgMax = it.value }
         update.useRawMax?.let { desiredUseRawMax = it.value }
         update.useMultipleExposure?.let { desiredUseMultipleExposure = it.value }
@@ -1032,9 +1033,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             desiredUseJpgMax = false
             desiredUseRawMax = false
         }
+        // 夜视模式与 RAW、多重曝光互斥：显式开启 RAW 或多重曝光时退出夜视，否则夜视优先。
+        if (update.useRaw?.value == true || update.useRawMax?.value == true ||
+            update.useMultipleExposure?.value == true
+        ) {
+            desiredNightVision = false
+        }
+        if (desiredNightVision) {
+            desiredUseRaw = false
+            desiredUseMultipleExposure = false
+        }
         // 专业模式与 HDR+ 是同一个拍摄能力，不再保留可独立关闭的状态。
         desiredUseRawMax = desiredUseRaw
-        val activeUseJpgMax = desiredUseJpgMax && !desiredUseRaw
+        val activeUseJpgMax = (desiredUseJpgMax || desiredNightVision) && !desiredUseRaw
         if (activeUseJpgMax && prefs.useLivePhoto) {
             cameraController.setUseLivePhoto(false)
             userPreferencesRepository.update { useLivePhoto = false }
@@ -1099,6 +1110,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             desiredMultiFrameOutputScale != currentState.multiFrameOutputScale
         ) {
             cameraController.setMultiFrameOutputScale(desiredMultiFrameOutputScale)
+        }
+        if (desiredNightVision != currentState.nightVisionEnabled) {
+            cameraController.setNightVisionEnabled(desiredNightVision)
         }
 
         if (captureModeWillChange) {
@@ -1178,6 +1192,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             if (update.useRaw != null || desiredUseRaw != prefs.useRaw) useRaw = desiredUseRaw
             if (update.useJpgMax != null || desiredUseJpgMax != prefs.useJpgMax) useJpgMax = desiredUseJpgMax
             if (update.useRawMax != null || desiredUseRawMax != prefs.useRawMax) useRawMax = desiredUseRawMax
+            if (update.nightVision != null || desiredNightVision != prefs.nightVisionMode) {
+                nightVisionMode = desiredNightVision
+            }
             update.ultraHdrGainMapEnabled?.let { ultraHdrGainMapEnabled = it.value }
             if (update.useMultipleExposure != null || desiredUseMultipleExposure != prefs.useMultipleExposure) {
                 useMultipleExposure = desiredUseMultipleExposure
@@ -1567,11 +1584,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         .stateIn(viewModelScope, SharingStarted.Eagerly, com.hinnka.mycamera.data.WidgetTheme.FOLLOW_SYSTEM)
 
     // 动态获取可用的 AI 模型列表 (UI 层按需触发刷新)
-    private val _availableOpenAIModels = MutableStateFlow<List<String>>(emptyList())
-    val availableOpenAIModels = _availableOpenAIModels.asStateFlow()
-
-    private val _isFetchingAIModels = MutableStateFlow(false)
-    val isFetchingAIModels = _isFetchingAIModels.asStateFlow()
 
     /** 在 ViewModel 生命周期内订阅设置中的一个字段（含当前值），用于把设置同步到副作用组件。 */
     private fun <T> syncPreference(select: (UserPreferences) -> T, apply: (T) -> Unit) {
@@ -1595,6 +1607,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     // 保存当前的 SurfaceTexture 以便切换摄像头时重用
     private var currentSurfaceTexture: SurfaceTexture? = null
+    private var cameraScreenResumed = false
+    private var cameraNeedsResume = false
     private var cameraOpenInFlight = false
     private var cameraReopenJob: Job? = null
     private var cameraErrorRecoveryJob: Job? = null
@@ -1851,10 +1865,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             if (cameraController.state.value.nrLevel != level) cameraController.setNRLevel(level)
         }
         syncPreference({ it.edgeLevel }, cameraController::setEdgeLevel)
-        viewModelScope.launch {
-            userPreferencesRepository.flow { it.videoNrLevel to it.videoEdgeLevel }
-                .collect { (nr, edge) -> cameraController.setVideoImageQualitySettings(nr, edge) }
-        }
         syncPreference({ it.rawMinShutterSpeedNs }) { value ->
             if (cameraController.state.value.rawMinShutterSpeedNs != value) {
                 cameraController.setRawMinShutterSpeedNs(value)
@@ -1898,8 +1908,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 val multipleExposureEnabled = it.useMultipleExposure
                 val effectiveUseRaw = it.useRaw && !multipleExposureEnabled
-                val effectiveUseJpgMax =
-                    it.useJpgMax && !effectiveUseRaw && !multipleExposureEnabled
+                val effectiveUseJpgMax = it.effectiveUseJpgMax
                 val effectiveUseRawMax =
                     it.useRawMax && effectiveUseRaw && !multipleExposureEnabled
                 val effectiveMultiFrameOutputScale = resolveMultiFrameOutputScale(
@@ -1922,6 +1931,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 if (currentCameraState.multiFrameOutputScale != effectiveMultiFrameOutputScale) {
                     cameraController.setMultiFrameOutputScale(effectiveMultiFrameOutputScale)
+                }
+                if (currentCameraState.nightVisionEnabled != it.nightVisionMode) {
+                    cameraController.setNightVisionEnabled(it.nightVisionMode)
                 }
                 if (
                     currentCameraState.jpgMultiFrameDenoiseFrameCount !=
@@ -1971,6 +1983,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 if (cameraController.state.value.meteringMode != it.meteringMode) {
                     cameraController.setMeteringMode(it.meteringMode)
                 }
+                cameraController.setVideoPipelineSettings(it.videoPipelineSettings)
                 cameraController.setCaptureMode(it.captureMode)
                 cameraController.setVideoResolution(it.videoResolution)
                 cameraController.setVideoFps(it.videoFps)
@@ -1979,10 +1992,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraController.setVideoLogLutMode(it.videoLogLutMode)
                 cameraController.setVideoBitrate(it.videoBitrate)
                 cameraController.setVideoRecordingPath(it.videoRecordingPath, it.videoRecordingTreeUri)
-                cameraController.setVideoStabilizationMode(it.videoStabilizationMode)
-                cameraController.setOppoSuperStabilizationEnabled(
-                    it.oppoSuperStabilizationEnabled
-                )
                 cameraController.setVideoEnhancedStabilizationStrength(
                     it.videoEnhancedStabilizationStrength
                 )
@@ -2146,6 +2155,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 } catch (e: IllegalArgumentException) {
                     // 如果保存的值无效，使用默认值
                 }
+                cameraController.setVideoPipelineSettings(prefs.videoPipelineSettings)
                 cameraController.setCaptureMode(prefs.captureMode)
                 cameraController.setVideoResolution(prefs.videoResolution)
                 cameraController.setVideoFps(prefs.videoFps)
@@ -2155,7 +2165,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraController.setVideoBitrate(prefs.videoBitrate)
                 cameraController.setVideoAudioInputId(userPreferencesRepository.latest().videoAudioInputId)
                 cameraController.setVideoRecordingPath(prefs.videoRecordingPath, prefs.videoRecordingTreeUri)
-                cameraController.setVideoStabilizationMode(prefs.videoStabilizationMode)
                 cameraController.setVideoEnhancedStabilizationStrength(
                     prefs.videoEnhancedStabilizationStrength
                 )
@@ -2191,8 +2200,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraController.setRawCfaCorrectionModes(prefs.rawCfaCorrectionModes)
                 cameraController.setMultiFrameOutputScale(
                     resolveMultiFrameOutputScale(
-                        useJpgMax = prefs.useJpgMax && !prefs.useRaw &&
-                            !prefs.useMultipleExposure,
+                        useJpgMax = prefs.effectiveUseJpgMax,
                         useRawMax = prefs.useRawMax && prefs.useRaw &&
                             !prefs.useMultipleExposure,
                         rawMaxOutputScale = prefs.rawMaxOutputScale,
@@ -2202,6 +2210,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraController.setJpgMultiFrameDenoiseFrameCount(
                     prefs.jpgMultiFrameDenoiseFrameCount
                 )
+                cameraController.setNightVisionEnabled(prefs.nightVisionMode)
                 cameraController.setHdrPlusMergeMode(prefs.hdrPlusMergeMode)
                 cameraController.setHdrPlusFrameCount(prefs.hdrPlusFrameCount)
                 cameraController.setUseJpgMaxHdrComposition(prefs.useJpgMaxHdrComposition)
@@ -2488,6 +2497,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
      */
     fun openCamera(surfaceTexture: SurfaceTexture) {
         PLog.d(TAG, "openCamera")
+        if (!cameraScreenResumed) {
+            currentSurfaceTexture = surfaceTexture
+            PLog.d(TAG, "Deferring camera open while camera screen is paused")
+            return
+        }
         if (currentSurfaceTexture === surfaceTexture && (state.value.isPreviewActive || cameraOpenInFlight)) {
             PLog.d(
                 TAG,
@@ -2503,12 +2517,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         surfaceTexture: SurfaceTexture,
         preserveVideoRecording: Boolean = false,
     ) {
+        if (!cameraScreenResumed) return
         cameraReopenJob?.cancel()
         cameraOpenInFlight = true
         cameraReopenJob = viewModelScope.launch {
             isInitialized.first { it }
-            if (currentSurfaceTexture !== surfaceTexture) return@launch
+            if (!cameraScreenResumed || currentSurfaceTexture !== surfaceTexture) return@launch
             syncVendorCaptureSettingsToController()
+            cameraNeedsResume = false
             cameraController.openCamera(
                 surfaceTexture = surfaceTexture,
                 preserveVideoRecording = preserveVideoRecording,
@@ -2667,14 +2683,27 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     /**
      * 检查相机状态并在必要时恢复
      */
+    fun pauseCameraScreen() {
+        cameraScreenResumed = false
+        cameraNeedsResume = true
+        cameraReopenJob?.cancel()
+        cameraOpenInFlight = false
+        // Keep the texture identity for a retained GL surface, but release the Camera2 device.
+        // A texture replacement on resume will supersede it through openCamera().
+        PLog.i(TAG, "Camera screen paused: releasing Camera2 device")
+        cameraController.closeCamera()
+    }
+
     fun checkAndRecoverCamera() {
+        cameraScreenResumed = true
         if (!state.value.isPreviewActive) {
             resetExposureCompensationForCameraRestart()
         }
 
         // 如果有保存的 SurfaceTexture，重新打开相机
         currentSurfaceTexture?.let { texture ->
-            if (!state.value.isPreviewActive && !cameraOpenInFlight) {
+            if ((cameraNeedsResume || !state.value.isPreviewActive) && !cameraOpenInFlight) {
+                PLog.i(TAG, "Camera screen resumed: reopening Camera2 device")
                 requestCameraOpen(texture)
             } else {
                 PLog.d(
@@ -3589,17 +3618,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setCaptureMode(mode: CaptureMode) {
-        setShootingMode(mode, useRaw = null)
+        setShootingMode(mode, useRaw = null, nightVision = state.value.nightVisionEnabled)
     }
 
     /**
-     * Applies the three-way shooting mode selection as one ordered operation.
+     * Applies the shooting mode selection (professional / photo / night vision / video) as one
+     * ordered operation.
      *
      * RAW is updated before leaving video mode so the public camera state never passes through
      * the other photo mode (VIDEO -> PROFESSIONAL -> PHOTO, for example). The capture-mode
      * change then owns the single camera restart required by the operation.
      */
-    fun setShootingMode(mode: CaptureMode, useRaw: Boolean?) {
+    fun setShootingMode(mode: CaptureMode, useRaw: Boolean?, nightVision: Boolean) {
         if (state.value.videoRecordingState.isRecording ||
             state.value.videoRecordingState.isProcessing
         ) {
@@ -3609,13 +3639,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         shootingModeSwitchJob?.cancel()
         val rawNeedsUpdate = useRaw != null &&
             (state.value.useRaw != useRaw || userPreferencesRepository.current.useRaw != useRaw)
-        if (state.value.captureMode == mode && !rawNeedsUpdate) return
+        val nightVisionNeedsUpdate = state.value.nightVisionEnabled != nightVision ||
+            userPreferencesRepository.current.nightVisionMode != nightVision
+        if (state.value.captureMode == mode && !rawNeedsUpdate && !nightVisionNeedsUpdate) return
 
         shootingModeSwitchJob = viewModelScope.launch {
             applyCameraFeatureUpdate(
                 CameraFeatureUpdate(
                     captureMode = SettingValue(mode),
                     useRaw = useRaw?.let(::SettingValue),
+                    nightVision = SettingValue(nightVision),
                 )
             )
         }
@@ -3656,21 +3689,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setVideoStabilizationMode(mode: com.hinnka.mycamera.video.VideoStabilizationMode) {
-        val previousConfig = state.value.videoConfig
-        cameraController.setVideoStabilizationMode(mode)
-        val resolvedConfig = state.value.videoConfig
-        if (state.value.captureMode == CaptureMode.VIDEO &&
-            (previousConfig.resolution != resolvedConfig.resolution ||
-                previousConfig.fps != resolvedConfig.fps)
-        ) {
-            reopenCamera()
-        }
+        if (state.value.videoRecordingState.isRecording || state.value.videoRecordingState.isProcessing) return
         viewModelScope.launch {
-            userPreferencesRepository.update {
-                videoStabilizationMode = resolvedConfig.stabilizationMode
-                videoResolution = resolvedConfig.resolution
-                videoFps = resolvedConfig.fps
-            }
+            userPreferencesRepository.update { videoStabilizationMode = mode }
         }
     }
 
@@ -3683,7 +3704,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setOppoSuperStabilizationEnabled(enabled: Boolean) {
-        cameraController.setOppoSuperStabilizationEnabled(enabled)
+        if (state.value.videoRecordingState.isRecording || state.value.videoRecordingState.isProcessing) return
         viewModelScope.launch {
             userPreferencesRepository.update { oppoSuperStabilizationEnabled = enabled }
         }
@@ -4205,45 +4226,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             locationManager.startUpdates()
         } else {
             locationManager.stopUpdates()
-        }
-    }
-
-    fun setUseBuiltInAiService(use: Boolean) {
-        if (use && !isPurchased.value) {
-            showPaymentDialog = true
-            return
-        }
-        userPreferencesRepository.updateAsync { useBuiltInAiService = use }
-    }
-
-    /**
-     * 查询可用的 AI 模型列表
-     */
-    fun fetchAvailableAIModels() {
-        if (_isFetchingAIModels.value) return
-
-        viewModelScope.launch {
-            _isFetchingAIModels.value = true
-
-            try {
-                val context = getApplication<Application>()
-                val client = OpenAIApiClient()
-                client.initialize(context)
-                val result = client.getAvailableModels()
-                result.onSuccess { models ->
-                    _availableOpenAIModels.value = models
-                    // 如果当前选择的模型为空且有可用模型，自动选择第一个
-                    if (userPreferencesRepository.current.openAIModel.isNullOrBlank() && models.isNotEmpty()) {
-                        userPreferencesRepository.updateAsync { openAIModel = models.first() }
-                    }
-                }.onFailure { e ->
-                    PLog.e(TAG, "Failed to fetch AI models", e)
-                }
-            } catch (e: Exception) {
-                PLog.e(TAG, "Error initializing OpenAIApiClient for model fetch", e)
-            } finally {
-                _isFetchingAIModels.value = false
-            }
         }
     }
 
@@ -5974,6 +5956,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     rawMaxHdrFusionEnabled = rawMaxHdrFusionEnabled,
                     rawMaxSpatialOutputMode = rawSpatialOutputMode,
                     rawMaxMergeMethod = rawMaxMergeMethod,
+                    nightVision = settings.state.isNightVisionActive,
                 )
             }
             PLog.d(TAG, "Image saved: $photoId, LUT: $lutIdToSave, Frame: $frameIdToSave")

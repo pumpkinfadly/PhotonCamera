@@ -1,5 +1,6 @@
 package com.hinnka.mycamera.gallery
 
+import com.hinnka.mycamera.processor.NightVisionCapture
 import android.app.PendingIntent
 import android.content.ContentUris
 import android.content.ContentValues
@@ -63,13 +64,12 @@ import com.hinnka.mycamera.raw.RawDemosaicProcessor
 import com.hinnka.mycamera.raw.RawMetadata
 import com.hinnka.mycamera.raw.RawRenderingEngine
 import com.hinnka.mycamera.raw.RawDenoiseDefaults
+import com.hinnka.mycamera.raw.DngNoiseProfile
+import com.hinnka.mycamera.raw.RawMgcTuningSnr
 import com.hinnka.mycamera.raw.RawSharpeningDefaults
 import com.hinnka.mycamera.raw.RawAdaptiveExposureMode
 import com.hinnka.mycamera.raw.RawCaptureProfileCoordinator
 import com.hinnka.mycamera.raw.RawSceneExposureMath
-import com.hinnka.mycamera.raw.RawAppliedLensShading
-import com.hinnka.mycamera.raw.RawAppliedLensShadingMetadata
-import com.hinnka.mycamera.raw.RawDenoiseHistoryMetadata
 import com.hinnka.mycamera.raw.RawPhotonHdrMetadata
 import com.hinnka.mycamera.raw.RawProfileToneMapMode
 import com.hinnka.mycamera.raw.SpectralFilmTuning
@@ -140,6 +140,9 @@ object GalleryManager {
     private const val AI_DENOISE_FILE = "ai_denoise.jpg"
     private const val THUMBNAIL_FILE = "thumbnail.jpg"
     private const val BOKEH_FILE = "bokeh.jpg"
+    private const val DEPTH_CACHE_FILE = "depthmap.phdp"
+    /** 8-bit depth PNG of versions before the float cache; never read any more. */
+    private const val LEGACY_DEPTH_CACHE_FILE = "depthmap.png"
     private const val DETAIL_HDR_FILE = "detail_hdr.jpg"
     private const val MULTIPLE_EXPOSURE_DIR = "multiple_exposure_sessions"
     private const val MULTIPLE_EXPOSURE_PREVIEW_FILE = "preview.jpg"
@@ -477,6 +480,32 @@ object GalleryManager {
         return File(context.getExternalFilesDir(Environment.DIRECTORY_PICTURES), PHOTOS_DIR)
     }
 
+    /** A photo's AI color match LUT (.plut), see [com.hinnka.mycamera.lut.PhotoColorMatch]. */
+    fun getAiColorMatchFile(context: Context, photoId: String, version: Long): File =
+        File(getPhotoDir(context, photoId, create = true), "$AI_COLOR_MATCH_FILE_PREFIX$version.plut")
+
+    /**
+     * Id of the [com.hinnka.mycamera.lut.ColorMatchReferenceStore] record a photo's AI color match
+     * was made from, stored next to its LUT.
+     */
+    fun getAiColorMatchReferenceFile(context: Context, photoId: String, version: Long): File =
+        File(getPhotoDir(context, photoId, create = true), "$AI_COLOR_MATCH_FILE_PREFIX$version.ref")
+
+    /** Deletes the photo's AI color match LUTs (and their reference records) except [keepVersions]. */
+    fun deleteAiColorMatchFiles(context: Context, photoId: String, keepVersions: Set<Long>) {
+        getPhotoDir(context, photoId).listFiles()?.forEach { file ->
+            if (!file.name.startsWith(AI_COLOR_MATCH_FILE_PREFIX)) return@forEach
+            val version = file.name.removePrefix(AI_COLOR_MATCH_FILE_PREFIX)
+                .substringBeforeLast('.')
+                .toLongOrNull()
+            if (version != null && version !in keepVersions) {
+                if (!file.delete()) PLog.w(TAG, "Cannot delete AI color match file: ${file.absolutePath}")
+            }
+        }
+    }
+
+    private const val AI_COLOR_MATCH_FILE_PREFIX = "ai_color_match_"
+
     private fun getPhotoDir(context: Context, photoId: String, create: Boolean = false): File {
         val dir = File(getPhotosBaseDir(context), photoId)
         if (create && !dir.exists()) {
@@ -596,21 +625,33 @@ object GalleryManager {
         return File(getPhotoDir(context, photoId), DNG_FILE)
     }
 
-    fun getAiDenoiseFile(context: Context, photoId: String): File {
-        return File(getPhotoDir(context, photoId), AI_DENOISE_FILE)
-    }
-
-    /** Photon 降噪基底条目所在目录（PhotoProcessor.updatePhotonDenoiseBase 管理条目）。 */
+    /** 非 RAW 照片降噪基底条目所在目录（PhotoProcessor.updatePhotonDenoiseBase 管理条目）。 */
     fun getPhotonDenoiseDir(context: Context, photoId: String): File {
         return getPhotoDir(context, photoId)
     }
 
-    fun getDepthFile(context: Context, photoId: String): File {
-        return File(getPhotoDir(context, photoId), "depthmap.png")
+    fun getAiDenoiseFile(context: Context, photoId: String): File {
+        return File(getPhotoDir(context, photoId), AI_DENOISE_FILE)
     }
 
     fun getFloatDepthFile(context: Context, photoId: String): File {
-        return File(getPhotoDir(context, photoId), "depthmap.phdp")
+        return File(getPhotoDir(context, photoId), DEPTH_CACHE_FILE)
+    }
+
+    /**
+     * Removes every photo's former 8-bit depth cache and each float depth cache for which
+     * [isStale] holds. Returns the number of removed files.
+     */
+    fun removeDepthCaches(context: Context, isStale: (File) -> Boolean): Int {
+        var removed = 0
+        getPhotosBaseDir(context).listFiles()?.forEach { photoDir ->
+            if (!photoDir.isDirectory) return@forEach
+            val legacy = File(photoDir, LEGACY_DEPTH_CACHE_FILE)
+            if (legacy.exists() && legacy.delete()) removed++
+            val cache = File(photoDir, DEPTH_CACHE_FILE)
+            if (cache.exists() && isStale(cache) && cache.delete()) removed++
+        }
+        return removed
     }
 
     fun getThumbnailFile(context: Context, photoId: String): File {
@@ -2340,19 +2381,12 @@ object GalleryManager {
             ) ?: return@withContext
             preparedDemosaicSourceToRelease = preparedProfile.gpuDemosaicedRawSource
             updatedMetadata = updatedMetadata.copy(
-                // Single-frame CFA keeps its gain map in the DNG; nothing is pre-applied or denoised.
-                customProperties = RawDenoiseHistoryMetadata.write(
-                    RawAppliedLensShadingMetadata.write(
-                        RawPhotonHdrMetadata.write(
-                            updatedMetadata.customProperties,
-                            preparedProfile.hdrRatio,
-                            preparedProfile.finalShortGain,
-                            preparedProfile.hdrNetPostExposureEv,
-                            preparedProfile.hdrNetInputExposureEv,
-                        ),
-                        null,
-                    ),
-                    null,
+                customProperties = RawPhotonHdrMetadata.write(
+                    updatedMetadata.customProperties,
+                    preparedProfile.hdrRatio,
+                    preparedProfile.finalShortGain,
+                    preparedProfile.hdrNetPostExposureEv,
+                    preparedProfile.hdrNetInputExposureEv,
                 ),
             )
 
@@ -2423,6 +2457,7 @@ object GalleryManager {
                 rawBlackPointCorrection = updatedMetadata.rawBlackPointCorrection ?: 0f,
                 rawWhitePointCorrection = updatedMetadata.rawWhitePointCorrection ?: 0f,
                 applyLensShadingCorrection = resolveRawLensShadingCorrectionEnabled(context, updatedMetadata),
+                mgcTuningSnr = RawMgcTuningSnr.read(updatedMetadata.customProperties),
                 rawBlackLevelMode = updatedMetadata.rawBlackLevelMode,
                 rawCustomBlackLevel = updatedMetadata.rawCustomBlackLevel,
                 rawWhiteLevelMode = updatedMetadata.rawWhiteLevelMode,
@@ -2516,6 +2551,7 @@ object GalleryManager {
                     rawBlackPointCorrection = updatedMetadata.rawBlackPointCorrection ?: 0f,
                     rawWhitePointCorrection = updatedMetadata.rawWhitePointCorrection ?: 0f,
                     applyLensShadingCorrection = resolveRawLensShadingCorrectionEnabled(context, updatedMetadata),
+                    mgcTuningSnr = RawMgcTuningSnr.read(updatedMetadata.customProperties),
                     rawBlackLevelMode = updatedMetadata.rawBlackLevelMode,
                     rawCustomBlackLevel = updatedMetadata.rawCustomBlackLevel,
                     rawWhiteLevelMode = updatedMetadata.rawWhiteLevelMode,
@@ -3201,6 +3237,7 @@ object GalleryManager {
         photoQuality: Int = 95,
         useSuperResolution: Boolean = false,
         superResolutionScale: Float = 1.0f,
+        nightVision: Boolean = false,
     ) = withContext(Dispatchers.IO) {
         try {
             val photoDir = getPhotoDir(context, photoId, true)
@@ -3220,6 +3257,14 @@ object GalleryManager {
 
             if (metadata.isMirrored) {
                 result = BitmapUtils.flipHorizontal(result)
+            }
+            if (nightVision) {
+                result = NightVisionCapture.process(
+                    context = context,
+                    bitmap = result,
+                    sensorIso = metadata.iso,
+                    photoProcessor = photoProcessor,
+                )
             }
 
             val previewBitmap = result
@@ -3473,7 +3518,9 @@ object GalleryManager {
             val finalStackResult = rawStackResult ?: return@withContext
             DngCaptureDiagnostics.put("merge.mergedFrameCount", finalStackResult.mergedFrameCount)
             DngCaptureDiagnostics.put("merge.outputSize", "${finalStackResult.width}x${finalStackResult.height}")
-            DngCaptureDiagnostics.put("merge.denoiseHistory", finalStackResult.denoiseHistory?.toString())
+            DngCaptureDiagnostics.put("merge.tuningSnr", finalStackResult.mgcDenoiseTuningSnr)
+            DngCaptureDiagnostics.put("merge.readNoise", finalStackResult.mgcDenoiseReadNoise?.contentToString())
+            DngCaptureDiagnostics.put("merge.shotNoise", finalStackResult.mgcDenoiseShotNoise?.contentToString())
             gpuSourceToRelease = finalStackResult.gpuLinearRgbSource
             gpuBayerSourceToRelease = finalStackResult.gpuBayerSource
             fun releaseInitialFusedBuffer() {
@@ -3504,7 +3551,11 @@ object GalleryManager {
                     stackWhiteLevel.toFloat()
                 },
                 frameCount = finalStackResult.mergedFrameCount,
-                denoiseHistory = finalStackResult.denoiseHistory,
+                mgcDenoiseCorrelation = finalStackResult.mgcDenoiseCorrelation,
+                mgcDenoiseReadNoise = finalStackResult.mgcDenoiseReadNoise,
+                mgcDenoiseShotNoise = finalStackResult.mgcDenoiseShotNoise,
+                mgcSpatialStrengthMap = finalStackResult.mgcSpatialStrengthMap,
+                mgcDenoiseTuningSnr = finalStackResult.mgcDenoiseTuningSnr,
                 mgcSharpenTuningSnr = finalStackResult.mgcSharpenTuningSnr,
                 mgcSharpenAttenuationScale =
                     finalStackResult.mgcSharpenAttenuationScale,
@@ -3526,11 +3577,16 @@ object GalleryManager {
                 else -> MgcSpatialGpuDenoiseMode.SPATIAL_DEFAULT
             }
             val defaultDenoiseModelAvailable = when (defaultDenoiseMode) {
-                MgcSpatialGpuDenoiseMode.SABRE_DEFAULT -> finalStackResult.denoiseHistory != null
+                MgcSpatialGpuDenoiseMode.SABRE_DEFAULT ->
+                    finalStackResult.mgcDenoiseCorrelation?.size == 128 &&
+                        finalStackResult.mgcDenoiseReadNoise?.size == 3 &&
+                        finalStackResult.mgcDenoiseShotNoise?.size == 3
                 MgcSpatialGpuDenoiseMode.SPATIAL_DEFAULT ->
                     MultiFrameConfig.ENABLE_MGC_SPATIAL_DEFAULT_DENOISE &&
                         !finalStackResult.mgcSpatialReferenceOnlyDiagnostic &&
-                        finalStackResult.denoiseHistory != null
+                        finalStackResult.mgcDenoiseCorrelation?.size == 128 &&
+                        finalStackResult.mgcDenoiseReadNoise?.size == 3 &&
+                        finalStackResult.mgcDenoiseShotNoise?.size == 3
                 MgcSpatialGpuDenoiseMode.BYPASS_DEFAULT_DENOISE -> true
             }
             if (defaultDenoiseRequested && !defaultDenoiseModelAvailable) {
@@ -3595,6 +3651,11 @@ object GalleryManager {
                 blackLevel = FloatArray(4),
                 whiteLevel = 65535f,
                 frameCount = 1,
+                mgcDenoiseCorrelation = null,
+                mgcDenoiseReadNoise = null,
+                mgcDenoiseShotNoise = null,
+                mgcSpatialStrengthMap = null,
+                mgcDenoiseTuningSnr = null,
             )
 
             val stackedMetadata = metadata
@@ -3656,6 +3717,12 @@ object GalleryManager {
                     viewfinderPreviewToCaptureRotationDegrees =
                         viewfinderPreviewToCaptureRotationDegrees(rotation, characteristics),
                 )
+                // The written pixels are the merge output: their DNG NoiseProfile is the merge's
+                // output noise model, not the reference frame's single-frame Camera2 model.
+                val mergedNoiseProfile = DngNoiseProfile.fromMergedModel(
+                    read = mergeOutputMetadata.mgcDenoiseReadNoise,
+                    shot = mergeOutputMetadata.mgcDenoiseShotNoise,
+                )
                 val profileStartMs = System.currentTimeMillis()
                 val dngProfilePreparation = RawProcessor.prepareRawDngProfile(
                     rawBuffer = null,
@@ -3680,41 +3747,23 @@ object GalleryManager {
                     options = profileOptions,
                     defaultCrop = dngDefaultCrop,
                     physicalRawCrop = physicalRawCrop,
+                    noiseProfile = mergedNoiseProfile,
                 )
                 if (dngProfilePreparation == null) {
                     PLog.e(TAG, "Failed to prepare shared RAW render/DNG profile")
                     return@withContext
                 }
-                // The persisted LinearRaw carries LSC in its pixels while its DNG drops the gain
-                // map; the denoiser needs the applied gains to undo them (docs §3.2).
-                val appliedLensShading = if (defaultDenoised.pixelsIncludeLensShadingCorrection) {
-                    RawAppliedLensShading.fromCamera2(
-                        rawMetadata.lensShadingMap,
-                        rawMetadata.lensShadingMapWidth,
-                        rawMetadata.lensShadingMapHeight,
-                    )
-                } else {
-                    null
-                }
-                appliedLensShading?.let {
-                    PLog.i(TAG, "Applied LSC persisted ${it.width}x${it.height} hash=${it.hashCode()}")
-                }
-                // Merge ratios and residual ratios of the persisted pixels (docs §2.2, §2.4).
-                val denoiseHistory = defaultDenoised.denoiseHistory
-                PLog.i(TAG, "Denoise history persisted $denoiseHistory")
                 updatedMetadata = updatedMetadata.copy(
-                    customProperties = RawDenoiseHistoryMetadata.write(
-                        RawAppliedLensShadingMetadata.write(
-                            RawPhotonHdrMetadata.write(
-                                updatedMetadata.customProperties,
-                                dngProfilePreparation.hdrRatio,
-                                dngProfilePreparation.finalShortGain,
-                                dngProfilePreparation.hdrNetPostExposureEv,
-                                dngProfilePreparation.hdrNetInputExposureEv,
-                            ),
-                            appliedLensShading,
+                    customProperties = RawMgcTuningSnr.write(
+                        RawPhotonHdrMetadata.write(
+                            updatedMetadata.customProperties,
+                            dngProfilePreparation.hdrRatio,
+                            dngProfilePreparation.finalShortGain,
+                            dngProfilePreparation.hdrNetPostExposureEv,
+                            dngProfilePreparation.hdrNetInputExposureEv,
                         ),
-                        denoiseHistory,
+                        sharpen = finalStackResult.mgcSharpenTuningSnr,
+                        denoise = finalStackResult.mgcDenoiseTuningSnr,
                     ),
                 )
                 val profileElapsedMs = System.currentTimeMillis() - profileStartMs
@@ -3754,6 +3803,7 @@ object GalleryManager {
                             preparedDngProfile = dngProfilePreparation,
                             preparedProfileOptions = profileOptions,
                             defaultCrop = dngDefaultCrop,
+                            noiseProfile = mergedNoiseProfile,
                         )
                     } finally {
                         LargeDirectBuffer.free(dngBuffer)
@@ -3774,8 +3824,7 @@ object GalleryManager {
                     rawBlackPointCorrection = updatedMetadata.rawBlackPointCorrection ?: 0f,
                     rawWhitePointCorrection = updatedMetadata.rawWhitePointCorrection ?: 0f,
                     applyLensShadingCorrection = resolveRawLensShadingCorrectionEnabled(context, updatedMetadata),
-                    appliedLensShading = RawAppliedLensShadingMetadata.read(updatedMetadata.customProperties),
-                    denoiseHistory = RawDenoiseHistoryMetadata.read(updatedMetadata.customProperties),
+                    mgcTuningSnr = RawMgcTuningSnr.read(updatedMetadata.customProperties),
                     rawBlackLevelMode = updatedMetadata.rawBlackLevelMode,
                     rawCustomBlackLevel = updatedMetadata.rawCustomBlackLevel,
                     rawWhiteLevelMode = updatedMetadata.rawWhiteLevelMode,
@@ -3826,6 +3875,7 @@ object GalleryManager {
                         defaultCrop = dngDefaultCrop,
                         rotation = rotation,
                         profilePreparation = dngProfilePreparation,
+                        noiseProfile = mergedNoiseProfile,
                     )
                 } else {
                     null
@@ -3870,8 +3920,7 @@ object GalleryManager {
                         rawBlackPointCorrection = updatedMetadata.rawBlackPointCorrection ?: 0f,
                         rawWhitePointCorrection = updatedMetadata.rawWhitePointCorrection ?: 0f,
                         applyLensShadingCorrection = resolveRawLensShadingCorrectionEnabled(context, updatedMetadata),
-                        appliedLensShading = appliedLensShading,
-                        denoiseHistory = denoiseHistory,
+                        mgcTuningSnr = RawMgcTuningSnr.read(updatedMetadata.customProperties),
                         rawBlackLevelMode = updatedMetadata.rawBlackLevelMode,
                         rawCustomBlackLevel = updatedMetadata.rawCustomBlackLevel,
                         rawWhiteLevelMode = updatedMetadata.rawWhiteLevelMode,
@@ -4156,8 +4205,7 @@ object GalleryManager {
             rawBlackPointCorrection = updatedMetadata.rawBlackPointCorrection ?: 0f,
             rawWhitePointCorrection = updatedMetadata.rawWhitePointCorrection ?: 0f,
             applyLensShadingCorrection = resolveRawLensShadingCorrectionEnabled(context, updatedMetadata),
-            appliedLensShading = RawAppliedLensShadingMetadata.read(updatedMetadata.customProperties),
-            denoiseHistory = RawDenoiseHistoryMetadata.read(updatedMetadata.customProperties),
+            mgcTuningSnr = RawMgcTuningSnr.read(updatedMetadata.customProperties),
             rawBlackLevelMode = updatedMetadata.rawBlackLevelMode,
             rawCustomBlackLevel = updatedMetadata.rawCustomBlackLevel,
             rawWhiteLevelMode = updatedMetadata.rawWhiteLevelMode,
@@ -4332,6 +4380,7 @@ object GalleryManager {
         preparedDngProfile: RawDngProfilePreparation? = null,
         preparedProfileOptions: RawDngProfilePreparationOptions? = null,
         defaultCrop: Rect? = null,
+        noiseProfile: FloatArray? = null,
     ): Boolean {
         val tempDngFile = File(dngFile.parentFile, "temp_stacked.dng")
         val captureInfo = metadata.toCaptureInfo()
@@ -4384,6 +4433,7 @@ object GalleryManager {
                     inputColStepSamples = inputColStepSamples,
                     pixelsIncludeLensShadingCorrection =
                         pixelsIncludeLensShadingCorrection,
+                    noiseProfile = noiseProfile,
                     dngProfilePreparationOptions = preparedProfileOptions
                         ?: rawDngProfilePreparationOptions(
                             context = context,
@@ -4509,6 +4559,7 @@ object GalleryManager {
         rawMaxHdrFusionEnabled: Boolean = true,
         rawMaxSpatialOutputMode: MgcSpatialOutputMode = MgcSpatialOutputMode.BAYER,
         rawMaxMergeMethod: MgcMergeMethod = MgcMergeMethod.SPATIAL_BAYER,
+        nightVision: Boolean = false,
     ) = withContext(Dispatchers.IO) {
         when (val format = images[0].format) {
             ImageFormat.YUV_420_888, ImageFormat.YCBCR_P010, ImageFormat.NV21 -> {
@@ -4525,7 +4576,8 @@ object GalleryManager {
                     chromaNoiseReductionValue,
                     photoQuality,
                     useSuperResolution,
-                    superResolutionScale
+                    superResolutionScale,
+                    nightVision,
                 )
             }
 
@@ -5615,8 +5667,7 @@ object GalleryManager {
                             rawBlackPointCorrection = updatedMetadata.rawBlackPointCorrection ?: 0f,
                             rawWhitePointCorrection = updatedMetadata.rawWhitePointCorrection ?: 0f,
                             applyLensShadingCorrection = resolveRawLensShadingCorrectionEnabled(context, updatedMetadata),
-                            appliedLensShading = RawAppliedLensShadingMetadata.read(updatedMetadata.customProperties),
-                            denoiseHistory = RawDenoiseHistoryMetadata.read(updatedMetadata.customProperties),
+                            mgcTuningSnr = RawMgcTuningSnr.read(updatedMetadata.customProperties),
                             rawBlackLevelMode = updatedMetadata.rawBlackLevelMode,
                             rawCustomBlackLevel = updatedMetadata.rawCustomBlackLevel,
                             rawWhiteLevelMode = updatedMetadata.rawWhiteLevelMode,
@@ -5792,8 +5843,7 @@ object GalleryManager {
                     rawBlackPointCorrection = updatedMetadata?.rawBlackPointCorrection ?: 0f,
                     rawWhitePointCorrection = updatedMetadata?.rawWhitePointCorrection ?: 0f,
                     applyLensShadingCorrection = resolveRawLensShadingCorrectionEnabled(context, updatedMetadata),
-                    appliedLensShading = RawAppliedLensShadingMetadata.read(rawMetadata.customProperties),
-                    denoiseHistory = RawDenoiseHistoryMetadata.read(rawMetadata.customProperties),
+                    mgcTuningSnr = RawMgcTuningSnr.read(rawMetadata.customProperties),
                     rawBlackLevelMode = updatedMetadata?.rawBlackLevelMode,
                     rawCustomBlackLevel = updatedMetadata?.rawCustomBlackLevel,
                     rawWhiteLevelMode = updatedMetadata?.rawWhiteLevelMode,

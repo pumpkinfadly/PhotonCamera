@@ -12,8 +12,8 @@ import android.opengl.GLES31
 import android.util.Half
 import com.hinnka.mycamera.camera.MultiFrameConfig
 import com.hinnka.mycamera.model.SafeImage
-import com.hinnka.mycamera.raw.RawDenoisePipeline
-import com.hinnka.mycamera.raw.denoise.PhotonMergeNoise
+import com.hinnka.mycamera.raw.MgcSpatialStrengthMap
+import com.hinnka.mycamera.raw.RawHotPixelShaders
 import com.hinnka.mycamera.raw.RawSceneAERawStats
 import com.hinnka.mycamera.utils.DngCaptureDiagnostics
 import com.hinnka.mycamera.utils.DirectBufferPixelPacker
@@ -167,6 +167,8 @@ internal class GlesMgcRawSpatialStacker(
         val cpuBuffer: ByteBuffer?,
         val gpuTexture: Int,
         val completionTimeline: GpuStackCompletionTimeline?,
+        /** Null when the merge feeds no multi-frame Spatial noise model. */
+        val strengthReadback: QueuedStrengthReadback?,
     )
 
     private data class TextureSpec(
@@ -230,6 +232,16 @@ internal class GlesMgcRawSpatialStacker(
         }
     }
 
+    /**
+     * MGC ProcessCaptureBaseFrame detects sensor defects once on the base frame; the burst then
+     * suppresses that list in every frame before alignment and merge.
+     */
+    private class HotPixelReference(
+        val image: SafeImage,
+        val blackLevel: FloatArray,
+        val noiseModel: RawNoiseModel,
+    )
+
     private data class FrameCalibration(
         val blackLevels: FloatArray,
         val inputGain: Float,
@@ -273,6 +285,52 @@ internal class GlesMgcRawSpatialStacker(
         val alignmentHeight: Int get() = geometry.alignmentHeight
         val rejectionWidth: Int get() = geometry.rejectionWidth
         val rejectionHeight: Int get() = geometry.rejectionHeight
+    }
+
+    private data class PixelPackBuffer(
+        val buffer: Int,
+        val byteCount: Int,
+    )
+
+    private data class QueuedTextureReadback(
+        val storage: PixelPackBuffer,
+        val mode: String,
+        val targetBindMs: Long,
+        val readSubmitMs: Long,
+        val totalSubmitMs: Long,
+    )
+
+    private data class QueuedStrengthReadback(
+        val alignment: PreparedTextureReadback,
+        val rejection: PreparedTextureReadback,
+        val fusedFixed16: PreparedTextureReadback,
+        val fusedFixed16PrepareSubmitMs: Long,
+    )
+
+    private data class PreparedTextureReadback(
+        val byteCount: Int,
+        val queuedGpuReadback: QueuedTextureReadback?,
+        val cpuBuffer: ByteBuffer?,
+        val mode: String,
+        val targetBindMs: Long,
+        val readSubmitMs: Long,
+        val totalSubmitMs: Long,
+    ) {
+        init {
+            require(byteCount > 0)
+            require((queuedGpuReadback == null) != (cpuBuffer == null)) {
+                "Fixed16 readback must own exactly one GPU or CPU storage"
+            }
+            require(queuedGpuReadback?.storage?.byteCount == null ||
+                queuedGpuReadback.storage.byteCount == byteCount)
+            require(cpuBuffer?.capacity() == null || cpuBuffer.capacity() >= byteCount)
+        }
+    }
+
+    private enum class StrengthReadbackEncoding {
+        FLOAT32,
+        UNORM8,
+        SINT16,
     }
 
     private data class BayerKernelTuning(
@@ -422,9 +480,6 @@ internal class GlesMgcRawSpatialStacker(
     private var sabreResolveGreenBalanceProgram = 0
     private var sabreResolveGreenProgram = 0
     private var sabreResolveOutputProgram = 0
-
-    /** §2.2 merge variance accumulator of the merge in flight; released with the merge. */
-    private var mergeNoise: PhotonMergeNoise? = null
     private var currentMergeCovariance = 0
     private var normalizeBayerProgram = 0
     // MergeRgbRaw16F16 on the GPU: per-frame DemosaicGreenRaw16, accumulation and resolve.
@@ -435,6 +490,24 @@ internal class GlesMgcRawSpatialStacker(
     private var spatialRgbResolveProgram = 0
     private var copyRgb16ToFloatProgram = 0
     private var rgbOutputAssembler: GlesMgcSpatialRgbOutputAssembler? = null
+    private var packBayerFixed16Program = 0
+    private var packRgbFixed16Program = 0
+    private var strengthFloatPackProgram = 0
+    private var strengthUnorm8PackProgram = 0
+    private var strengthSint16PackProgram = 0
+    private var hotPixelDetectProgram = 0
+    private var hotPixelResolveProgram = 0
+    private var hotPixelSuppressProgram = 0
+    private var hotPixelReference: HotPixelReference? = null
+    /** Resolved sensor-coordinate defect mask of [hotPixelReference], applied to every frame. */
+    private var hotPixelMask = 0
+    /**
+     * Two upload slots, alternated per frame like the temporal RAW textures: re-uploading into
+     * the slot the previous frame's suppression pass still samples would stall the CPU until
+     * the GPU drains every pass queued ahead of that read.
+     */
+    private val hotPixelStagingRaw = IntArray(2)
+    private var hotPixelStagingSlot = 0
     private var supportsComputePrograms = false
     private var supportsComputeReadback = false
     private var maxShaderStorageBlockBytes = 0L
@@ -534,6 +607,7 @@ internal class GlesMgcRawSpatialStacker(
                 includeReferenceHighlightMask = hasBentoCandidate || hasShadowLongFrame,
                 includeTemporalProcessing = hasAuxiliaryFrames,
             )
+            beginHotPixelSuppression(frames.first(), resolvedNoiseModels.first().model)
             val programInitMs = (System.nanoTime() - programInitStartNs) / 1_000_000L
             renderFbo = createFramebuffer()
             applyRawRenderState()
@@ -716,22 +790,6 @@ internal class GlesMgcRawSpatialStacker(
                 frame = frames.first(),
                 exposureScale = 1f,
                 kernelTuning = bayerKernelTuning,
-            )
-            // §2.2 of docs/photon-multiscale-denoise.md: every merged frame enters with its
-            // nominal global weight; the per-pixel rejection maps are not part of the model.
-            val photonMergeNoise = PhotonMergeNoise(
-                RawDenoisePipeline.SPATIAL,
-                referenceCalibration.cameraRgbReadNoise,
-                referenceCalibration.cameraRgbShotNoise,
-                width,
-                height,
-            ).also { mergeNoise = it }
-            // [acceptance] is the weight texture the merge samples for this frame (0: none).
-            fun admitMergeNoise(calibration: FrameCalibration, acceptance: Int) = photonMergeNoise.add(
-                calibration.globalFrameWeight,
-                calibration.cameraRgbReadNoise,
-                calibration.cameraRgbShotNoise,
-                acceptance,
             )
             PLog.i(
                 TAG,
@@ -1394,8 +1452,10 @@ internal class GlesMgcRawSpatialStacker(
             }
             val spatialNoiseFrameCount =
                 1 + (if (bentoAccepted) 1 else 0) + temporalMergeCount
-            // The RGB AOT merge consumes the captured alignment / rejection atlases.
-            if (outputMode == MgcSpatialOutputMode.RGB) {
+            if (outputMode == MgcSpatialOutputMode.RGB ||
+                (MultiFrameConfig.ENABLE_MGC_SPATIAL_DEFAULT_DENOISE &&
+                    !referenceOnly && spatialNoiseFrameCount > 1)
+            ) {
                 strengthCapture = createStrengthCapture(
                     frameCount = spatialNoiseFrameCount,
                     referenceCalibration = referenceCalibration,
@@ -1446,19 +1506,17 @@ internal class GlesMgcRawSpatialStacker(
                         ),
                     )
                 }
-                val baseAcceptance = when {
-                    identityTemporalWeights -> identityWeight
-                    outputMode == MgcSpatialOutputMode.RGB -> bentoRgbBaseRejection
-                    else -> bentoBaseWeight
-                }
-                admitMergeNoise(referenceCalibration, baseAcceptance)
                 strengthCapture?.let { capture ->
                     captureStrengthFrame(
                         capture = capture,
                         frameIndex = capturedFrameIndex++,
                         calibration = referenceCalibration,
                         alignmentTexture = zeroFlow,
-                        rejectionTexture = baseAcceptance,
+                        rejectionTexture = when {
+                            identityTemporalWeights -> identityWeight
+                            outputMode == MgcSpatialOutputMode.RGB -> bentoRgbBaseRejection
+                            else -> bentoBaseWeight
+                        },
                         identityRejection = identityTemporalWeights,
                     )
                 }
@@ -1488,23 +1546,22 @@ internal class GlesMgcRawSpatialStacker(
                         ),
                     )
                 }
-                val shortAcceptance = when {
-                    identityTemporalWeights -> identityWeight
-                    // bentoMask is on the RAW/2 guide domain. RGB AOT consumes an
-                    // exact RAW/4 rejection/acceptance plane, so use the already
-                    // resampled selected-short weight instead of cropping the RAW/2
-                    // texture through strengthRejection's exact-domain texelFetch.
-                    outputMode == MgcSpatialOutputMode.RGB -> diagnosticBentoShortWeight
-                    else -> bentoShortWeight
-                }
-                admitMergeNoise(checkNotNull(bentoCalibration), shortAcceptance)
                 strengthCapture?.let { capture ->
                     captureStrengthFrame(
                         capture = capture,
                         frameIndex = capturedFrameIndex++,
                         calibration = checkNotNull(bentoCalibration),
                         alignmentTexture = bentoBayerAlignmentTexture,
-                        rejectionTexture = shortAcceptance,
+                        rejectionTexture = when {
+                            identityTemporalWeights -> identityWeight
+                            // bentoMask is on the RAW/2 guide domain. RGB AOT consumes an
+                            // exact RAW/4 rejection/acceptance plane, so use the already
+                            // resampled selected-short weight instead of cropping the RAW/2
+                            // texture through strengthRejection's exact-domain texelFetch.
+                            outputMode == MgcSpatialOutputMode.RGB ->
+                                diagnosticBentoShortWeight
+                            else -> bentoShortWeight
+                        },
                         identityRejection = identityTemporalWeights,
                     )
                 }
@@ -1535,8 +1592,6 @@ internal class GlesMgcRawSpatialStacker(
                         ),
                     )
                 }
-                // Merged without a frame weight texture: acceptance 1 everywhere.
-                admitMergeNoise(referenceCalibration, 0)
                 strengthCapture?.let { capture ->
                     captureStrengthFrame(
                         capture = capture,
@@ -1715,19 +1770,17 @@ internal class GlesMgcRawSpatialStacker(
                             ),
                         )
                     }
-                    val frameAcceptance = if (outputMode == MgcSpatialOutputMode.RGB) {
-                        rgbAotRejection
-                    } else {
-                        mergeWeight
-                    }
-                    admitMergeNoise(prepared.calibration, frameAcceptance)
                     strengthCapture?.let { capture ->
                         captureStrengthFrame(
                             capture = capture,
                             frameIndex = capturedFrameIndex++,
                             calibration = prepared.calibration,
                             alignmentTexture = prepared.bayerAlignmentTexture,
-                            rejectionTexture = frameAcceptance,
+                            rejectionTexture = if (outputMode == MgcSpatialOutputMode.RGB) {
+                                rgbAotRejection
+                            } else {
+                                mergeWeight
+                            },
                             identityRejection = identityTemporalWeights,
                         )
                     }
@@ -1752,6 +1805,17 @@ internal class GlesMgcRawSpatialStacker(
                     "MGC Spatial noise capture count=$capturedFrameIndex, " +
                         "expected=${capture.frameCount}"
                 }
+            }
+            var strengthQueueElapsedMs = 0L
+            var queuedStrengthReadback = if (
+                readyStrengthCapture?.outputMode == MgcSpatialOutputMode.BAYER
+            ) {
+                val startNs = System.nanoTime()
+                queueStrengthReadback(readyStrengthCapture, accumulatorColor).also {
+                    strengthQueueElapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                }
+            } else {
+                null
             }
             val lensShadingCorrectionApplied: Boolean
             if (outputMode == MgcSpatialOutputMode.RGB) {
@@ -1783,6 +1847,8 @@ internal class GlesMgcRawSpatialStacker(
                 )
                 val rgbMergeStartNs = System.nanoTime()
                 val rgbOutput = renderSpatialRgbMerge(
+                    queueNoiseSignal = MultiFrameConfig.ENABLE_MGC_SPATIAL_DEFAULT_DENOISE &&
+                        !referenceOnly && spatialNoiseFrameCount > 1,
                     frames = rgbMergeFrames,
                     images = images,
                     outputExposureScale = outputExposure.normalizationScale,
@@ -1793,6 +1859,7 @@ internal class GlesMgcRawSpatialStacker(
                 cpuOutput = rgbOutput.cpuBuffer
                 exportedRgbTexture = rgbOutput.gpuTexture
                 exportedRgbCompletionTimeline = rgbOutput.completionTimeline
+                queuedStrengthReadback = rgbOutput.strengthReadback
                 lensShadingCorrectionApplied = hasLensShading()
                 PLog.i(
                     TAG,
@@ -1817,7 +1884,133 @@ internal class GlesMgcRawSpatialStacker(
                 }
                 lensShadingCorrectionApplied = false
             }
+            if (queuedStrengthReadback != null) {
+                PLog.i(
+                    TAG,
+                    "MGC Spatial strength readback queued mode=${outputMode.name} bytes=" +
+                        "${queuedStrengthReadback.alignment.byteCount.toLong() +
+                            queuedStrengthReadback.rejection.byteCount.toLong() +
+                            queuedStrengthReadback.fusedFixed16.byteCount.toLong()} " +
+                        "fixed16PrepareSubmit=" +
+                        "${queuedStrengthReadback.fusedFixed16PrepareSubmitMs}ms " +
+                        "modes=${queuedStrengthReadback.alignment.mode}/" +
+                        "${queuedStrengthReadback.rejection.mode}/" +
+                        "${queuedStrengthReadback.fusedFixed16.mode} " +
+                        "alignmentSubmit=${queuedStrengthReadback.alignment.totalSubmitMs}ms " +
+                        "rejectionSubmit=${queuedStrengthReadback.rejection.totalSubmitMs}ms " +
+                        "fixed16Submit=${queuedStrengthReadback.fusedFixed16.totalSubmitMs}ms " +
+                        "enqueue=${strengthQueueElapsedMs}ms",
+                )
+            }
+            // Bayer queues all three diagnostics before output materialization. RGB packs the
+            // exact merged camera-RGB signal during tiled reconstruction, then queues the two
+            // matching RGB-resolution temporal atlases before resolving the RGB AOT.
+            val strengthResolveStartNs = System.nanoTime()
+            val spatialDenoiseEnabled =
+                MultiFrameConfig.ENABLE_MGC_SPATIAL_DEFAULT_DENOISE && !referenceOnly
+            val spatialNoiseModel = if (spatialDenoiseEnabled) {
+                if (spatialNoiseFrameCount == 1) {
+                    createIdentitySpatialNoiseModel(referenceCalibration)
+                } else {
+                    val capture = checkNotNull(strengthCapture) {
+                        "MGC Spatial multi-frame noise capture is unavailable"
+                    }
+                    val readback = checkNotNull(queuedStrengthReadback) {
+                        "MGC Spatial multi-frame noise readback is unavailable"
+                    }
+                    checkNotNull(resolveSpatialNoiseModel(capture, readback)) {
+                        "MGC Spatial multi-frame AOT noise model failed"
+                    }
+                }
+            } else {
+                null
+            }
+            if (queuedStrengthReadback != null) {
+                PLog.i(
+                    TAG,
+                    "MGC Spatial strength readback resolved mode=${outputMode.name} " +
+                        "took=${(System.nanoTime() - strengthResolveStartNs) / 1_000_000L}ms",
+                )
+            }
+            val denoiseModel = if (spatialNoiseModel != null) {
+                when (outputMode) {
+                    MgcSpatialOutputMode.BAYER ->
+                        MgcSpatialDenoiseModel.fromBayerDiagnostics(
+                            outputWeightsSumTotalDiag0 =
+                                spatialNoiseModel.outputWeightsSumTotalDiag0,
+                            outputWeightsSumTotalDiag1 =
+                                spatialNoiseModel.outputWeightsSumTotalDiag1,
+                        )
+                    MgcSpatialOutputMode.RGB ->
+                        MgcSpatialDenoiseModel.fromRgbDiagnostics(
+                            outputWeightsSumTotalDiag0 =
+                                spatialNoiseModel.outputWeightsSumTotalDiag0,
+                            outputWeightsSumTotalDiag1 =
+                                spatialNoiseModel.outputWeightsSumTotalDiag1,
+                        )
+                }
+            } else {
+                null
+            }
+            val outputShotNoise = spatialNoiseModel?.outputShotNoise?.let { values ->
+                FloatArray(values.size) { channel ->
+                    values[channel] * outputExposure.shotNoiseScale
+                }
+            }
+            val outputReadNoise = spatialNoiseModel?.outputReadNoise?.let { values ->
+                FloatArray(values.size) { channel ->
+                    values[channel] * outputExposure.readNoiseVarianceScale
+                }
+            }
+            if (spatialDenoiseEnabled) {
+                checkNotNull(spatialNoiseModel) {
+                    "MGC Spatial output noise coefficients were not produced"
+                }
+                checkNotNull(denoiseModel) {
+                    "MGC Spatial correlation spectrum was not produced"
+                }
+            }
+            if (spatialNoiseModel != null && denoiseModel != null) {
+                PLog.i(
+                    TAG,
+                    "MGC Spatial denoise model aotMode=${outputMode.name} " +
+                        "captureFrames=${strengthCapture?.frameCount} " +
+                        "diag0=${spatialNoiseModel.outputWeightsSumTotalDiag0.contentToString()} " +
+                        "diag1=${spatialNoiseModel.outputWeightsSumTotalDiag1.contentToString()} " +
+                        "savannahRatio=${denoiseModel.diagnosticRatio} " +
+                        "savannahTaps=[${denoiseModel.outerTap}," +
+                        "${denoiseModel.centerTap},${denoiseModel.outerTap}] " +
+                        "read=${outputReadNoise?.contentToString()} " +
+                        "shot=${outputShotNoise?.contentToString()} " +
+                        "outputExposureScale=${outputExposure.normalizationScale} " +
+                        "strength=spatial-aot readback=atlas-pbo-deferred",
+                )
+            }
             checkGlError("MGC Spatial ${outputMode.name} merge")
+            // MGC's base-SNR * sqrt(planned frame count) value is only a pre-merge planning
+            // estimate. FinishRaw leaves its explicit SNR override unset and evaluates the
+            // propagated Spatial output NoiseModel instead, after alignment/rejection weights
+            // and output-exposure normalization have been folded into read/shot.
+            val propagatedOutputSnr = if (outputReadNoise != null && outputShotNoise != null) {
+                MgcSpatialMergeTuning.outputNoiseModelSnr(
+                    signal = bayerKernelTuning.referenceSignal *
+                        outputExposure.normalizationScale,
+                    greenReadVariance = outputReadNoise.getOrElse(1) { Float.NaN },
+                    greenShotNoiseFactor = outputShotNoise.getOrElse(1) { Float.NaN },
+                )
+            } else {
+                null
+            }
+            val finishRawDenoiseSnr = if (spatialDenoiseEnabled) {
+                checkNotNull(propagatedOutputSnr) {
+                    "MGC Spatial output NoiseModel cannot produce a finite SNR"
+                }
+            } else {
+                MgcSpatialMergeTuning.mergedSnr(
+                    bayerKernelTuning.referenceSnr,
+                    mergedFrames,
+                )
+            }
             val resultLabel = when {
                 exportedRgbTexture != 0 -> "${gpuLinearRgbStorage.name}_GPU"
                 exportedBayerTexture != 0 -> "BAYER16_GPU"
@@ -1829,6 +2022,12 @@ internal class GlesMgcRawSpatialStacker(
                 "MGC Spatial ${outputMode.name} merge complete frames=$mergedFrames " +
                     "output=${outputWidth}x$outputHeight " +
                     "referenceSnr=${bayerKernelTuning.referenceSnr} " +
+                    "finishRawDenoiseSnr=$finishRawDenoiseSnr " +
+                    "finishRawDenoiseSnrSource=${if (propagatedOutputSnr != null) {
+                        "spatial-output-noise-model"
+                    } else {
+                        "reference-snr-frame-count-fallback"
+                    }} " +
                     "lscApplied=$lensShadingCorrectionApplied result=$resultLabel " +
                     "programInit=${programInitMs}ms " +
                     "queueMode=${if (outputMode == MgcSpatialOutputMode.RGB) {
@@ -1874,10 +2073,13 @@ internal class GlesMgcRawSpatialStacker(
                 },
                 lensShadingCorrectionApplied = lensShadingCorrectionApplied,
                 mergedFrameCount = mergedFrames,
-                denoiseHistory = photonMergeNoise.history(
-                    bayerKernelTuning.referenceSignal,
-                    outputExposure.normalizationScale,
+                mgcDenoiseCorrelation = denoiseModel?.correlation,
+                mgcDenoiseReadNoise = outputReadNoise,
+                mgcDenoiseShotNoise = outputShotNoise,
+                mgcSpatialStrengthMap = spatialNoiseModel?.strengthMap?.let(
+                    ::mapSpatialStrengthToOutputCoordinates,
                 ),
+                mgcDenoiseTuningSnr = finishRawDenoiseSnr,
                 mgcSharpenTuningSnr = bayerKernelTuning.referenceSnr,
                 mgcSharpenAttenuationScale = finishRawSharpenAttenuationScale,
                 mgcSpatialReferenceOnlyDiagnostic = referenceOnly,
@@ -1958,6 +2160,7 @@ internal class GlesMgcRawSpatialStacker(
             if (useCurrentGlContext) attachCurrentEgl() else initEgl()
             ensureGles3()
             initSabrePrograms()
+            beginHotPixelSuppression(frames.first(), resolvedNoiseModels.first().model)
             renderFbo = createFramebuffer()
             applyRawRenderState()
 
@@ -2050,18 +2253,12 @@ internal class GlesMgcRawSpatialStacker(
                 exposureScale = 1f,
                 kernelTuning = kernelTuning,
             )
-            // §2.2 of docs/photon-multiscale-denoise.md: Sabre merges its frames with equal
-            // nominal weight.
-            val photonMergeNoise = PhotonMergeNoise(
-                RawDenoisePipeline.SABRE,
-                referenceCalibration.cameraRgbReadNoise,
-                referenceCalibration.cameraRgbShotNoise,
-                width,
-                height,
-            ).also { mergeNoise = it }.apply {
-                // The reference merges without a frame weight texture (useFrameWeight = false).
-                add(1f, referenceCalibration.cameraRgbReadNoise, referenceCalibration.cameraRgbShotNoise, 0)
-            }
+            val noiseFrames = arrayListOf(
+                MgcSabreMergedNoiseModel.Frame(
+                    referenceCalibration.cameraRgbReadNoise,
+                    referenceCalibration.cameraRgbShotNoise,
+                ),
+            )
             PLog.i(
                 SABRE_TAG,
                 "MGC Sabre NoiseModel meanSignal=${kernelTuning.referenceSignal} " +
@@ -2131,6 +2328,10 @@ internal class GlesMgcRawSpatialStacker(
                     referenceExposure / validExposureProduct(frame.exposureProduct)
                     ).toFloat().coerceIn(MIN_EXPOSURE_SCALE, MAX_EXPOSURE_SCALE)
                 val calibration = calibrationForFrame(frame, exposureScale, kernelTuning)
+                noiseFrames += MgcSabreMergedNoiseModel.Frame(
+                    calibration.cameraRgbReadNoise,
+                    calibration.cameraRgbShotNoise,
+                )
                 uploadRaw(images[index], currentRaw, "Sabre frame $index")
                 renderSabreExtract(currentRaw, currentExtracted, extractedWidth, extractedHeight)
                 val noiseTexture = createSabreNoiseLut(referenceCalibration, calibration)
@@ -2205,7 +2406,6 @@ internal class GlesMgcRawSpatialStacker(
                     coverageHeight,
                     accumulatedWeightScale,
                 )
-                photonMergeNoise.add(1f, calibration.cameraRgbReadNoise, calibration.cameraRgbShotNoise, frameWeight)
                 renderSabreMerge(
                     extracted = currentExtracted,
                     flow = flow,
@@ -2226,6 +2426,20 @@ internal class GlesMgcRawSpatialStacker(
                 releaseTexturesFrom(transientTextureStart)
                 GlesGpuScheduler.yieldToUiRenderer()
             }
+
+            val mergedNoiseModel = MgcSabreMergedNoiseModel.merge(
+                noiseFrames,
+                kernelTuning.referenceSnr,
+                PhotonCoreImagingTuning.denoise.noiseSpectrumSeed,
+            )
+            PLog.i(
+                SABRE_TAG,
+                "MGC Sabre merged NoiseModel " +
+                    "snrCorrection=${MgcSabreMergedNoiseModel.snrCorrection(kernelTuning.referenceSnr)} " +
+                    "read=${mergedNoiseModel.read.contentToString()} " +
+                    "shot=${mergedNoiseModel.shot.contentToString()} " +
+                    "spectrumSeed=${mergedNoiseModel.correlation[0]}",
+            )
 
             renderSabreDehomogenize(
                 accumulatedColor,
@@ -2335,11 +2549,19 @@ internal class GlesMgcRawSpatialStacker(
                 }
             }
             checkGlError("MGC Sabre Resolve/VGN output")
+            // Classic Sabre composes exposure-normalized frame models and applies its SNR
+            // correction before FinishRaw estimates SNR from the resulting green coefficients.
+            val finishRawDenoiseSnr = checkNotNull(MgcSpatialMergeTuning.outputNoiseModelSnr(
+                signal = kernelTuning.referenceSignal,
+                greenReadVariance = mergedNoiseModel.read[1],
+                greenShotNoiseFactor = mergedNoiseModel.shot[1],
+            )) { "MGC Sabre merged NoiseModel cannot produce a finite SNR" }
             PLog.i(
                 SABRE_TAG,
                 "MGC Sabre complete frames=${frames.size} native=${width}x$height " +
                     "output=${outputWidth}x$outputHeight " +
                     "referenceSnr=${kernelTuning.referenceSnr} " +
+                    "finishRawDenoiseSnr=$finishRawDenoiseSnr " +
                     "result=${if (exportedTexture != 0) gpuLinearRgbStorage.name + "_GPU" else "RGB16_CPU"} " +
                     "total=${elapsedMs(processStartNs)}ms",
             )
@@ -2365,7 +2587,10 @@ internal class GlesMgcRawSpatialStacker(
                 },
                 lensShadingCorrectionApplied = hasLensShading(),
                 mergedFrameCount = frames.size,
-                denoiseHistory = photonMergeNoise.history(kernelTuning.referenceSignal),
+                mgcDenoiseReadNoise = mergedNoiseModel.read,
+                mgcDenoiseShotNoise = mergedNoiseModel.shot,
+                mgcDenoiseCorrelation = mergedNoiseModel.correlation,
+                mgcDenoiseTuningSnr = finishRawDenoiseSnr,
                 mgcSharpenTuningSnr = kernelTuning.referenceSnr,
                 mgcSharpenAttenuationScale = sabreResolveParameters.demosaicSharpness,
             )
@@ -3060,6 +3285,35 @@ internal class GlesMgcRawSpatialStacker(
             GlesMgcRawSpatialShaders.normalizeBayer,
             "mgc_spatial_bayer16",
         )
+        packBayerFixed16Program = linkProgram(
+            GlesMgcRawSpatialShaders.packBayerFixed16,
+            "mgc_spatial_bayer_fixed16",
+        )
+        packRgbFixed16Program = linkProgram(
+            GlesMgcSpatialRgbMergeShaders.packFixed16,
+            "mgc_spatial_rgb_fixed16",
+        )
+        if (supportsComputeReadback) {
+            runCatching {
+                strengthFloatPackProgram = linkComputeProgram(
+                    MgcStrengthReadbackShaders.FLOAT32,
+                    "mgc_strength_pack_float32",
+                )
+                strengthUnorm8PackProgram = linkComputeProgram(
+                    MgcStrengthReadbackShaders.UNORM8,
+                    "mgc_strength_pack_unorm8",
+                )
+                strengthSint16PackProgram = linkComputeProgram(
+                    MgcStrengthReadbackShaders.SINT16,
+                    "mgc_strength_pack_sint16",
+                )
+            }.onFailure { error ->
+                strengthFloatPackProgram = 0
+                strengthUnorm8PackProgram = 0
+                strengthSint16PackProgram = 0
+                PLog.w(TAG, "MGC strength SSBO pack unavailable; using framebuffer readback", error)
+            }
+        }
     }
 
     private fun createRgbOutputAssembler(
@@ -3258,14 +3512,12 @@ internal class GlesMgcRawSpatialStacker(
             image = image,
             blackLevel = canonicalBlackLevelForFrame(frame),
         )
-        val referenceSignal = if (processorPipeline == MgcRawProcessorPipeline.SABRE) {
-            resolveFusionReferenceSignal(
-                measuredSignal = measuredReferenceSignal,
-                fallbackSignal = PhotonCoreImagingTuning.fusion.missingReferenceSignal,
-            )
-        } else {
-            measuredReferenceSignal ?: 0f
-        }
+        // V25 ComputeSNR (0x5edd674) evaluates a missing mean as 0.18 / unapplied gain for
+        // every merge; a zero signal would select the strongest denoise node.
+        val referenceSignal = resolveFusionReferenceSignal(
+            measuredSignal = measuredReferenceSignal,
+            fallbackSignal = PhotonCoreImagingTuning.fusion.missingReferenceSignal,
+        )
         val noiseModel = noiseModelForFrame(frame)
         val shotNoise = noiseModel.normalizedShotNoiseForShader(cfaPattern)
         val readNoise = noiseModel.normalizedReadNoiseForShader(cfaPattern)
@@ -5418,6 +5670,679 @@ internal class GlesMgcRawSpatialStacker(
         )
     }
 
+    private fun createIdentitySpatialNoiseModel(
+        referenceCalibration: FrameCalibration,
+    ): MgcSpatialStrengthMapGenerator.Result {
+        val geometry = mgcSpatialDiagnosticGeometry(
+            outputMode = outputMode,
+            imageWidth = width,
+            imageHeight = height,
+        )
+        val noise = spatialNoiseParameters(referenceCalibration)
+        PLog.i(
+            TAG,
+            "MGC Spatial single-frame identity noise model " +
+                "strengthQ8=$SPATIAL_IDENTITY_STRENGTH_Q8 " +
+                "read=${noise.read.contentToString()} shot=${noise.shot.contentToString()}",
+        )
+        return MgcSpatialStrengthMapGenerator.Result(
+            strengthMap = MgcSpatialStrengthMap(
+                width = geometry.rejectionWidth,
+                height = geometry.rejectionHeight,
+                q8 = ShortArray(geometry.rejectionWidth * geometry.rejectionHeight) {
+                    SPATIAL_IDENTITY_STRENGTH_Q8.toShort()
+                },
+            ),
+            outputReadNoise = noise.read,
+            outputShotNoise = noise.shot,
+            outputWeightsSumTotalDiag0 = FloatArray(3) { SPATIAL_IDENTITY_MULTIPLIER },
+            outputWeightsSumTotalDiag1 = FloatArray(3),
+        )
+    }
+
+    private fun queueStrengthReadback(
+        capture: StrengthCapture,
+        accumulator: Int = 0,
+        preparedFusedFixed16: PreparedTextureReadback? = null,
+    ): QueuedStrengthReadback {
+        check(capture.captured.all { it }) {
+            "MGC Spatial noise capture incomplete: ${capture.captured.contentToString()}"
+        }
+        val allocationStartNs = System.nanoTime()
+        val alignment = queuePreparedTextureReadback(
+                texture = capture.alignmentAtlas,
+                textureWidth = capture.alignmentLayout.atlasWidth,
+                textureHeight = capture.alignmentLayout.atlasHeight,
+                encoding = StrengthReadbackEncoding.FLOAT32,
+                byteCount = strengthAlignmentReadbackByteCount(capture),
+                label = "MGC Spatial strength alignment atlas",
+                atlasLayout = capture.alignmentLayout,
+            )
+        val rejection = queuePreparedTextureReadback(
+                texture = capture.rejectionAtlas,
+                textureWidth = capture.rejectionLayout.atlasWidth,
+                textureHeight = capture.rejectionLayout.atlasHeight,
+                encoding = StrengthReadbackEncoding.UNORM8,
+                byteCount = strengthRejectionReadbackByteCount(capture),
+                label = "MGC Spatial strength rejection atlas",
+                atlasLayout = capture.rejectionLayout,
+            )
+        val fusedFixed16: PreparedTextureReadback
+        val fusedFixed16PrepareSubmitMs: Long
+        if (capture.outputMode == MgcSpatialOutputMode.BAYER) {
+            check(accumulator != 0 && preparedFusedFixed16 == null)
+            val fusedFixed16Readback = allocatePixelPackBuffer(
+                strengthFixed16ReadbackByteCount(capture),
+                "MGC Spatial Bayer Fixed16 noise source",
+            )
+            val quadWidth = ceilDiv(capture.geometry.imageWidth, 16) * 8
+            val quadHeight = ceilDiv(capture.geometry.imageHeight, 16) * 8
+            val fusedFixed16StartNs = System.nanoTime()
+            val fusedFixed16Texture = renderBayerFixed16Planes(accumulator)
+            fusedFixed16PrepareSubmitMs =
+                (System.nanoTime() - fusedFixed16StartNs) / 1_000_000L
+            val queued = queueTextureReadback(
+                texture = fusedFixed16Texture,
+                textureWidth = quadWidth,
+                textureHeight = quadHeight * 4,
+                encoding = StrengthReadbackEncoding.SINT16,
+                storage = fusedFixed16Readback,
+                label = "MGC Spatial Bayer Fixed16 noise source",
+            )
+            fusedFixed16 = PreparedTextureReadback(
+                byteCount = queued.storage.byteCount,
+                queuedGpuReadback = queued,
+                cpuBuffer = null,
+                mode = queued.mode,
+                targetBindMs = queued.targetBindMs,
+                readSubmitMs = queued.readSubmitMs,
+                totalSubmitMs = queued.totalSubmitMs,
+            )
+        } else {
+            check(accumulator == 0)
+            fusedFixed16 = checkNotNull(preparedFusedFixed16) {
+                "MGC Spatial RGB Fixed16 diagnostic signal was not prepared"
+            }
+            check(
+                fusedFixed16.byteCount == strengthFixed16ReadbackByteCount(capture)
+            ) {
+                "MGC Spatial RGB Fixed16 readback size=${fusedFixed16.byteCount}, " +
+                    "expected=${strengthFixed16ReadbackByteCount(capture)}"
+            }
+            fusedFixed16PrepareSubmitMs = fusedFixed16.totalSubmitMs
+        }
+        PLog.i(
+            TAG,
+            "MGC Spatial strength PBOs prepared mode=${capture.outputMode.name} " +
+                "image=${capture.geometry.imageWidth}x${capture.geometry.imageHeight} bytes=" +
+                "${alignment.byteCount.toLong() + rejection.byteCount +
+                    fusedFixed16.byteCount} " +
+                "took=${(System.nanoTime() - allocationStartNs) / 1_000_000L}ms",
+        )
+        return QueuedStrengthReadback(
+            alignment = alignment,
+            rejection = rejection,
+            fusedFixed16 = fusedFixed16,
+            fusedFixed16PrepareSubmitMs = fusedFixed16PrepareSubmitMs,
+        )
+    }
+
+    private fun strengthAlignmentReadbackByteCount(capture: StrengthCapture): Int =
+        (
+            capture.alignmentWidth.toLong() * capture.alignmentHeight *
+                capture.frameCount * 2L * Float.SIZE_BYTES
+            ).also { bytes -> require(bytes in 1..Int.MAX_VALUE.toLong()) }
+            .toInt()
+
+    private fun strengthRejectionReadbackByteCount(capture: StrengthCapture): Int =
+        (
+            capture.rejectionWidth.toLong() * capture.rejectionHeight * capture.frameCount
+            ).also { bytes -> require(bytes in 1..Int.MAX_VALUE.toLong()) }
+            .toInt()
+
+    private fun strengthFixed16ReadbackByteCount(capture: StrengthCapture): Int =
+        (capture.geometry.fixed16SampleCount * Short.SIZE_BYTES)
+            .also { bytes -> require(bytes in 1..Int.MAX_VALUE.toLong()) }
+            .toInt()
+
+    private fun allocatePixelPackBuffer(
+        byteCount: Int,
+        label: String,
+    ): PixelPackBuffer {
+        require(byteCount > 0)
+        val ids = IntArray(1)
+        GLES30.glGenBuffers(1, ids, 0)
+        val buffer = ids[0]
+        check(buffer != 0) { "$label glGenBuffers returned 0" }
+        buffers += buffer
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, buffer)
+        val allocationByteCount = ((byteCount.toLong() + 3L) and -4L)
+            .also { bytes -> require(bytes <= Int.MAX_VALUE) }
+            .toInt()
+        GLES30.glBufferData(
+            GLES30.GL_PIXEL_PACK_BUFFER,
+            allocationByteCount,
+            null,
+            GLES30.GL_STREAM_READ,
+        )
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        checkGlError("allocate $label PBO")
+        return PixelPackBuffer(buffer, byteCount)
+    }
+
+    private fun releasePixelPackBuffer(storage: PixelPackBuffer, label: String) {
+        if (!buffers.remove(storage.buffer)) return
+        GLES30.glDeleteBuffers(1, intArrayOf(storage.buffer), 0)
+        checkGlError("release $label")
+    }
+
+    private fun queueTextureReadback(
+        texture: Int,
+        textureWidth: Int,
+        textureHeight: Int,
+        encoding: StrengthReadbackEncoding,
+        storage: PixelPackBuffer,
+        label: String,
+        atlasLayout: MgcSpatialStrengthAtlasLayout? = null,
+    ): QueuedTextureReadback {
+        atlasLayout?.let { layout ->
+            require(layout.atlasWidth == textureWidth && layout.atlasHeight == textureHeight)
+        }
+        val bytesPerValue = when (encoding) {
+            StrengthReadbackEncoding.FLOAT32 -> Float.SIZE_BYTES
+            StrengthReadbackEncoding.UNORM8 -> Byte.SIZE_BYTES
+            StrengthReadbackEncoding.SINT16 -> Short.SIZE_BYTES
+        }
+        val logicalValueCount = atlasLayout?.logicalValueCount
+            ?: textureWidth.toLong() * textureHeight
+        require(logicalValueCount * bytesPerValue == storage.byteCount.toLong()) {
+            "$label logical readback size does not match storage: " +
+                "values=$logicalValueCount bytesPerValue=$bytesPerValue " +
+                "storage=${storage.byteCount}"
+        }
+        val packProgram = when (encoding) {
+            StrengthReadbackEncoding.FLOAT32 -> strengthFloatPackProgram
+            StrengthReadbackEncoding.UNORM8 -> strengthUnorm8PackProgram
+            StrengthReadbackEncoding.SINT16 -> strengthSint16PackProgram
+        }
+        val invocationCount = when (encoding) {
+            StrengthReadbackEncoding.FLOAT32 -> logicalValueCount
+            StrengthReadbackEncoding.UNORM8 -> (logicalValueCount + 3L) / 4L
+            StrengthReadbackEncoding.SINT16 -> (logicalValueCount + 1L) / 2L
+        }
+        val requiredGroupCount =
+            (invocationCount + GlesComputeWorkGroup.LINEAR_SIZE - 1L) /
+                GlesComputeWorkGroup.LINEAR_SIZE
+        val packedStorageBytes = (storage.byteCount.toLong() + 3L) and -4L
+        val hasComputeDispatchCapacity =
+            requiredGroupCount <= maxComputePackGroupsX.toLong() * maxComputePackGroupsY
+        if (packProgram != 0 &&
+            packedStorageBytes <= maxShaderStorageBlockBytes &&
+            hasComputeDispatchCapacity
+        ) {
+            val dispatch = createMgcSpatialStrengthPackDispatch(
+                invocationCount = invocationCount,
+                localSize = GlesComputeWorkGroup.LINEAR_SIZE,
+                maximumGroupsX = maxComputePackGroupsX,
+                maximumGroupsY = maxComputePackGroupsY,
+            )
+            return queueTextureSsboPack(
+                texture = texture,
+                textureWidth = textureWidth,
+                textureHeight = textureHeight,
+                encoding = encoding,
+                storage = storage,
+                program = packProgram,
+                label = label,
+                atlasLayout = atlasLayout,
+                invocationCount = invocationCount,
+                dispatch = dispatch,
+            )
+        }
+        if (packProgram != 0 && packedStorageBytes > maxShaderStorageBlockBytes) {
+            PLog.w(
+                TAG,
+                "MGC Spatial strength SSBO pack exceeds device block limit; " +
+                    "label=$label bytes=$packedStorageBytes " +
+                    "max=$maxShaderStorageBlockBytes, using framebuffer readback",
+            )
+        }
+        if (packProgram != 0 && !hasComputeDispatchCapacity) {
+            PLog.w(
+                TAG,
+                "MGC Spatial strength SSBO pack exceeds device dispatch grid; " +
+                    "label=$label groups=$requiredGroupCount " +
+                    "max=${maxComputePackGroupsX}x$maxComputePackGroupsY, " +
+                    "using framebuffer readback",
+            )
+        }
+        val totalStartNs = System.nanoTime()
+        val targetBindStartNs = System.nanoTime()
+        bindRenderTargets(intArrayOf(texture), label)
+        val targetBindMs = (System.nanoTime() - targetBindStartNs) / 1_000_000L
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, storage.buffer)
+        GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
+        GLES30.glPixelStorei(GLES30.GL_PACK_ROW_LENGTH, 0)
+        val readSubmitStartNs = System.nanoTime()
+        val readFormat = when (encoding) {
+            StrengthReadbackEncoding.FLOAT32,
+            StrengthReadbackEncoding.UNORM8 -> GLES30.GL_RED
+            StrengthReadbackEncoding.SINT16 -> GLES30.GL_RED_INTEGER
+        }
+        val readType = when (encoding) {
+            StrengthReadbackEncoding.FLOAT32 -> GLES30.GL_FLOAT
+            StrengthReadbackEncoding.UNORM8 -> GLES30.GL_UNSIGNED_BYTE
+            StrengthReadbackEncoding.SINT16 -> GLES30.GL_SHORT
+        }
+        if (atlasLayout == null || atlasLayout.columns == 1) {
+            GLES30.glReadPixels(
+                0,
+                0,
+                textureWidth,
+                textureHeight,
+                readFormat,
+                readType,
+                0,
+            )
+        } else {
+            for (plane in 0 until atlasLayout.planeCount) {
+                val byteOffset = (atlasLayout.planeValueCount * plane * bytesPerValue)
+                    .also { offset -> require(offset <= Int.MAX_VALUE) }
+                    .toInt()
+                GLES30.glReadPixels(
+                    atlasLayout.originX(plane),
+                    atlasLayout.originY(plane),
+                    atlasLayout.planeWidth,
+                    atlasLayout.planeHeight,
+                    readFormat,
+                    readType,
+                    byteOffset,
+                )
+            }
+        }
+        val readSubmitMs = (System.nanoTime() - readSubmitStartNs) / 1_000_000L
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        checkGlError("queue $label")
+        return QueuedTextureReadback(
+            storage = storage,
+            mode = if (atlasLayout == null || atlasLayout.columns == 1) {
+                "framebuffer-readpixels"
+            } else {
+                "framebuffer-readpixels-atlas"
+            },
+            targetBindMs = targetBindMs,
+            readSubmitMs = readSubmitMs,
+            totalSubmitMs = (System.nanoTime() - totalStartNs) / 1_000_000L,
+        ).also { queued ->
+            PLog.i(
+                TAG,
+                "MGC Spatial strength PBO submit label=$label " +
+                    "mode=${queued.mode} bytes=${storage.byteCount} " +
+                    "setup=${queued.targetBindMs}ms submit=${queued.readSubmitMs}ms " +
+                    "total=${queued.totalSubmitMs}ms",
+            )
+        }
+    }
+
+    private fun queuePreparedTextureReadback(
+        texture: Int,
+        textureWidth: Int,
+        textureHeight: Int,
+        encoding: StrengthReadbackEncoding,
+        byteCount: Int,
+        label: String,
+        atlasLayout: MgcSpatialStrengthAtlasLayout? = null,
+    ): PreparedTextureReadback {
+        val storage = allocatePixelPackBuffer(byteCount, label)
+        val queued = queueTextureReadback(
+            texture = texture,
+            textureWidth = textureWidth,
+            textureHeight = textureHeight,
+            encoding = encoding,
+            storage = storage,
+            label = label,
+            atlasLayout = atlasLayout,
+        )
+        return PreparedTextureReadback(
+            byteCount = queued.storage.byteCount,
+            queuedGpuReadback = queued,
+            cpuBuffer = null,
+            mode = queued.mode,
+            targetBindMs = queued.targetBindMs,
+            readSubmitMs = queued.readSubmitMs,
+            totalSubmitMs = queued.totalSubmitMs,
+        )
+    }
+
+    private fun queueTextureSsboPack(
+        texture: Int,
+        textureWidth: Int,
+        textureHeight: Int,
+        encoding: StrengthReadbackEncoding,
+        storage: PixelPackBuffer,
+        program: Int,
+        label: String,
+        atlasLayout: MgcSpatialStrengthAtlasLayout?,
+        invocationCount: Long,
+        dispatch: MgcSpatialStrengthPackDispatch,
+    ): QueuedTextureReadback {
+        val totalStartNs = System.nanoTime()
+        val setupStartNs = System.nanoTime()
+        GLES31.glUseProgram(program)
+        GLES31.glActiveTexture(GLES31.GL_TEXTURE0)
+        GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, texture)
+        GLES31.glUniform1i(GLES31.glGetUniformLocation(program, "uSource"), 0)
+        val planeWidth = atlasLayout?.planeWidth ?: textureWidth
+        val planeHeight = atlasLayout?.planeHeight ?: textureHeight
+        val planeCount = atlasLayout?.planeCount ?: 1
+        val atlasColumns = atlasLayout?.columns ?: 1
+        GLES31.glUniform2i(
+            GLES31.glGetUniformLocation(program, "uPlaneSize"),
+            planeWidth,
+            planeHeight,
+        )
+        GLES31.glUniform1i(
+            GLES31.glGetUniformLocation(program, "uPlaneCount"),
+            planeCount,
+        )
+        GLES31.glUniform1i(
+            GLES31.glGetUniformLocation(program, "uAtlasColumns"),
+            atlasColumns,
+        )
+        GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 0, storage.buffer)
+        val setupMs = (System.nanoTime() - setupStartNs) / 1_000_000L
+        val valueCount = planeWidth.toLong() * planeHeight * planeCount
+        val expectedInvocationCount = when (encoding) {
+            StrengthReadbackEncoding.FLOAT32 -> valueCount
+            StrengthReadbackEncoding.UNORM8 -> (valueCount + 3L) / 4L
+            StrengthReadbackEncoding.SINT16 -> (valueCount + 1L) / 2L
+        }
+        check(invocationCount == expectedInvocationCount)
+        require(invocationCount in 1..Int.MAX_VALUE.toLong()) {
+            "$label pack invocation count is invalid: $invocationCount"
+        }
+        val submitStartNs = System.nanoTime()
+        GLES31.glDispatchCompute(
+            dispatch.groupsX,
+            dispatch.groupsY,
+            1,
+        )
+        GLES31.glMemoryBarrier(
+            GLES31.GL_SHADER_STORAGE_BARRIER_BIT or GLES31.GL_BUFFER_UPDATE_BARRIER_BIT,
+        )
+        val submitMs = (System.nanoTime() - submitStartNs) / 1_000_000L
+        GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 0, 0)
+        GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, 0)
+        GLES31.glUseProgram(0)
+        checkGlError("queue $label SSBO pack")
+        return QueuedTextureReadback(
+            storage = storage,
+            mode = "compute-ssbo-pack-${dispatch.groupsX}x${dispatch.groupsY}",
+            targetBindMs = setupMs,
+            readSubmitMs = submitMs,
+            totalSubmitMs = (System.nanoTime() - totalStartNs) / 1_000_000L,
+        ).also { queued ->
+            PLog.i(
+                TAG,
+                "MGC Spatial strength PBO submit label=$label mode=${queued.mode} " +
+                    "bytes=${storage.byteCount} setup=${queued.targetBindMs}ms " +
+                    "submit=${queued.readSubmitMs}ms total=${queued.totalSubmitMs}ms",
+            )
+        }
+    }
+
+    private fun mapPixelPackBuffer(
+        buffer: Int,
+        byteCount: Int,
+        label: String,
+    ): ByteBuffer {
+        val startNs = System.nanoTime()
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, buffer)
+        val mapped = GLES30.glMapBufferRange(
+            GLES30.GL_PIXEL_PACK_BUFFER,
+            0,
+            byteCount,
+            GLES30.GL_MAP_READ_BIT,
+        ) as? ByteBuffer ?: error("Unable to map $label")
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        PLog.i(
+            TAG,
+            "MGC Spatial strength PBO mapped label=$label bytes=$byteCount " +
+                "wait=${(System.nanoTime() - startNs) / 1_000_000L}ms",
+        )
+        return mapped.order(ByteOrder.nativeOrder()).apply {
+            position(0)
+            limit(byteCount)
+        }
+    }
+
+    private fun unmapPixelPackBuffer(buffer: Int) {
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, buffer)
+        check(GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)) {
+            "MGC Spatial readback buffer contents became invalid"
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+    }
+
+    private fun materializePreparedReadbackToHost(
+        prepared: PreparedTextureReadback,
+        label: String,
+    ): PreparedTextureReadback {
+        val queued = checkNotNull(prepared.queuedGpuReadback) {
+            "$label is already host-resident"
+        }
+        check(prepared.cpuBuffer == null)
+        val host = LargeDirectBuffer.allocate(prepared.byteCount.toLong(), label)
+            ?.order(ByteOrder.nativeOrder()) ?: run {
+                releasePixelPackBuffer(queued.storage, label)
+                error("Unable to allocate $label")
+            }
+        var mapped: ByteBuffer? = null
+        val materializeStartNs = System.nanoTime()
+        try {
+            try {
+                mapped = mapPixelPackBuffer(
+                    queued.storage.buffer,
+                    prepared.byteCount,
+                    label,
+                )
+                host.clear()
+                host.put(checkNotNull(mapped).duplicate())
+                host.rewind()
+            } finally {
+                try {
+                    if (mapped != null) {
+                        unmapPixelPackBuffer(queued.storage.buffer)
+                    }
+                } finally {
+                    releasePixelPackBuffer(queued.storage, label)
+                }
+            }
+        } catch (throwable: Throwable) {
+            LargeDirectBuffer.free(host)
+            throw throwable
+        }
+        val materializeMs = (System.nanoTime() - materializeStartNs) / 1_000_000L
+        return PreparedTextureReadback(
+            byteCount = prepared.byteCount,
+            queuedGpuReadback = null,
+            cpuBuffer = host,
+            mode = "${prepared.mode}-host",
+            targetBindMs = prepared.targetBindMs,
+            readSubmitMs = prepared.readSubmitMs,
+            totalSubmitMs = prepared.totalSubmitMs + materializeMs,
+        ).also {
+            PLog.i(
+                TAG,
+                "MGC Spatial diagnostic host materialized label=$label " +
+                    "bytes=${prepared.byteCount} took=${materializeMs}ms",
+            )
+        }
+    }
+
+    private fun resolveSpatialNoiseModel(
+        capture: StrengthCapture,
+        queued: QueuedStrengthReadback,
+    ): MgcSpatialStrengthMapGenerator.Result? {
+        val totalStartNs = System.nanoTime()
+        var diagnosticsMs = 0L
+        var aotMs = 0L
+        var alignment: ByteBuffer? = null
+        var rejection: ByteBuffer? = null
+        var fusedFixed16: ByteBuffer? = null
+        var alignmentGpuMapped = false
+        var rejectionGpuMapped = false
+        var fusedFixed16GpuMapped = false
+        return try {
+            alignment = queued.alignment.queuedGpuReadback?.let { gpuReadback ->
+                mapPixelPackBuffer(
+                    gpuReadback.storage.buffer,
+                    gpuReadback.storage.byteCount,
+                    "MGC Spatial strength alignment atlas",
+                ).also { alignmentGpuMapped = true }
+            } ?: checkNotNull(queued.alignment.cpuBuffer).duplicate()
+                .order(ByteOrder.nativeOrder())
+                .apply {
+                    position(0)
+                    limit(queued.alignment.byteCount)
+                }
+            rejection = queued.rejection.queuedGpuReadback?.let { gpuReadback ->
+                mapPixelPackBuffer(
+                    gpuReadback.storage.buffer,
+                    gpuReadback.storage.byteCount,
+                    "MGC Spatial strength rejection atlas",
+                ).also { rejectionGpuMapped = true }
+            } ?: checkNotNull(queued.rejection.cpuBuffer).duplicate()
+                .order(ByteOrder.nativeOrder())
+                .apply {
+                    position(0)
+                    limit(queued.rejection.byteCount)
+                }
+            fusedFixed16 = queued.fusedFixed16.queuedGpuReadback?.let { gpuReadback ->
+                mapPixelPackBuffer(
+                    gpuReadback.storage.buffer,
+                    gpuReadback.storage.byteCount,
+                    "MGC Spatial ${capture.outputMode.name} Fixed16 noise source",
+                ).also { fusedFixed16GpuMapped = true }
+            } ?: checkNotNull(queued.fusedFixed16.cpuBuffer).duplicate()
+                .order(ByteOrder.nativeOrder())
+                .apply {
+                    position(0)
+                    limit(queued.fusedFixed16.byteCount)
+                }
+            val mappedAlignment = checkNotNull(alignment)
+            val mappedRejection = checkNotNull(rejection)
+            val mappedFusedFixed16 = checkNotNull(fusedFixed16)
+            if (RawStackRuntimeDebug.mgcSpatialInputDiagnosticsEnabled) {
+                val diagnosticsStartNs = System.nanoTime()
+                logSpatialNoiseInputs(capture, mappedAlignment, mappedRejection)
+                diagnosticsMs = (System.nanoTime() - diagnosticsStartNs) / 1_000_000L
+            }
+            val aotStartNs = System.nanoTime()
+            MgcSpatialStrengthMapGenerator.compute(
+                outputMode = capture.outputMode,
+                fusedFixed16 = mappedFusedFixed16,
+                width = capture.geometry.imageWidth,
+                height = capture.geometry.imageHeight,
+                cfaPattern = cfaPattern,
+                alignment = mappedAlignment,
+                alignmentWidth = capture.alignmentWidth,
+                alignmentHeight = capture.alignmentHeight,
+                rejection = mappedRejection,
+                rejectionWidth = capture.rejectionWidth,
+                rejectionHeight = capture.rejectionHeight,
+                frameCount = capture.frameCount,
+                inputReadNoise = capture.inputReadNoise,
+                inputShotNoise = capture.inputShotNoise,
+                frameWeights = capture.frameWeights,
+                kernelSigmas = capture.kernelSigmas,
+            ).also {
+                aotMs = (System.nanoTime() - aotStartNs) / 1_000_000L
+            }
+        } finally {
+            val unmapStartNs = System.nanoTime()
+            if (fusedFixed16GpuMapped) {
+                unmapPixelPackBuffer(
+                    checkNotNull(queued.fusedFixed16.queuedGpuReadback).storage.buffer,
+                )
+            }
+            if (rejectionGpuMapped) {
+                unmapPixelPackBuffer(
+                    checkNotNull(queued.rejection.queuedGpuReadback).storage.buffer,
+                )
+            }
+            if (alignmentGpuMapped) {
+                unmapPixelPackBuffer(
+                    checkNotNull(queued.alignment.queuedGpuReadback).storage.buffer,
+                )
+            }
+            PLog.i(
+                TAG,
+                "MGC Spatial strength resolve mode=${capture.outputMode.name} " +
+                    "diagnostics=${diagnosticsMs}ms " +
+                    "aot=${aotMs}ms " +
+                    "unmap=${(System.nanoTime() - unmapStartNs) / 1_000_000L}ms " +
+                    "total=${(System.nanoTime() - totalStartNs) / 1_000_000L}ms",
+            )
+        }
+    }
+
+    private fun logSpatialNoiseInputs(
+        capture: StrengthCapture,
+        alignmentStorage: ByteBuffer,
+        rejectionStorage: ByteBuffer,
+    ) {
+        val alignmentPlane = capture.alignmentWidth * capture.alignmentHeight
+        val alignment = alignmentStorage.duplicate()
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+        val alignmentMeanAbs = FloatArray(capture.frameCount)
+        val alignmentMaxAbs = FloatArray(capture.frameCount)
+        for (frame in 0 until capture.frameCount) {
+            var sum = 0.0
+            var maximum = 0f
+            for (component in 0 until 2) {
+                val base = (component * capture.frameCount + frame) * alignmentPlane
+                for (pixel in 0 until alignmentPlane) {
+                    val absolute = kotlin.math.abs(alignment.get(base + pixel))
+                    sum += absolute.toDouble()
+                    maximum = max(maximum, absolute)
+                }
+            }
+            alignmentMeanAbs[frame] =
+                (sum / (alignmentPlane * 2).toDouble()).toFloat()
+            alignmentMaxAbs[frame] = maximum
+        }
+
+        val rejectionPlane = capture.rejectionWidth * capture.rejectionHeight
+        val rejection = rejectionStorage.duplicate()
+        val acceptedWeightMean = FloatArray(capture.frameCount)
+        for (frame in 0 until capture.frameCount) {
+            var sum = 0L
+            val base = frame * rejectionPlane
+            for (pixel in 0 until rejectionPlane) {
+                sum += rejection.get(base + pixel).toInt() and 0xff
+            }
+            acceptedWeightMean[frame] =
+                sum.toFloat() / (rejectionPlane.toFloat() * 255f)
+        }
+
+        PLog.i(
+            TAG,
+            "MGC Spatial noise inputs mode=${capture.outputMode.name} " +
+                "image=${capture.geometry.imageWidth}x${capture.geometry.imageHeight} " +
+                "frames=${capture.frameCount} " +
+                "alignmentMeanAbs=${alignmentMeanAbs.contentToString()} " +
+                "alignmentMaxAbs=${alignmentMaxAbs.contentToString()} " +
+                "acceptedWeightMean=${acceptedWeightMean.contentToString()} " +
+                "read(channel-major)=${capture.inputReadNoise.contentToString()} " +
+                "shot(channel-major)=${capture.inputShotNoise.contentToString()} " +
+                "frameWeight=${capture.frameWeights.contentToString()} " +
+                "kernelSigma=${capture.kernelSigmas.contentToString()}",
+        )
+    }
+
     private fun logLinearKernelMask(
         texture: Int,
         selectedFrameIndex: Int,
@@ -5598,6 +6523,7 @@ internal class GlesMgcRawSpatialStacker(
      * reconstructing edge direction independently per color channel.
      */
     private fun renderSpatialRgbMerge(
+        queueNoiseSignal: Boolean,
         frames: List<RgbMergeFrame>,
         images: List<SafeImage>,
         outputExposureScale: Float,
@@ -5657,7 +6583,8 @@ internal class GlesMgcRawSpatialStacker(
             outputAssembler.initStorage(listOf(fullOutputTile))
             val lensShadingTexture = createLensShadingTexture()
             val mergeStartNs = System.nanoTime()
-            mergeSpatialRgbFrames(
+            val strengthReadback = mergeSpatialRgbFrames(
+                queueNoiseSignal = queueNoiseSignal,
                 frames = frames,
                 images = images,
                 mergeSharpness = mergeSharpness,
@@ -5667,6 +6594,7 @@ internal class GlesMgcRawSpatialStacker(
                 target = outputAssembler.normalizationTargetTexture(),
                 outputExposureScale = outputExposureScale,
                 cameraWhite = mergeCameraWhite,
+                referenceWhite = referenceWhite,
                 ultrashortWeight = ultrashortWeight,
             )
             val mergeMs = elapsedMs(mergeStartNs)
@@ -5735,6 +6663,7 @@ internal class GlesMgcRawSpatialStacker(
                 cpuBuffer = cpuOutput,
                 gpuTexture = gpuOutput,
                 completionTimeline = completionTimeline,
+                strengthReadback = strengthReadback,
             )
         } catch (throwable: Throwable) {
             completionTimeline?.releasePending()
@@ -5783,6 +6712,7 @@ internal class GlesMgcRawSpatialStacker(
      * slices are read directly from the strength atlases.
      */
     private fun mergeSpatialRgbFrames(
+        queueNoiseSignal: Boolean,
         frames: List<RgbMergeFrame>,
         images: List<SafeImage>,
         mergeSharpness: Float,
@@ -5792,8 +6722,9 @@ internal class GlesMgcRawSpatialStacker(
         target: Int,
         outputExposureScale: Float,
         cameraWhite: FloatArray,
+        referenceWhite: Float,
         ultrashortWeight: Int,
-    ) {
+    ): QueuedStrengthReadback? {
         require(referenceBlack.size == 4)
         // Offset of the red site; the AOT merges in a virtual RGGB frame anchored there.
         val (redX, redY) = when (cfaPattern) {
@@ -5945,6 +6876,36 @@ internal class GlesMgcRawSpatialStacker(
                     GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT,
             )
             checkGlError("MGC Spatial RGB merge resolve")
+            if (!queueNoiseSignal) return null
+            // The noise-model AOT reads the unnormalized merge; queue it with the temporal
+            // atlases before the fusion arena (sums and atlases) is released.
+            val fixed16StartNs = System.nanoTime()
+            val (fixed16, fixed16Layout) = renderRgbFixed16Planes(sums, referenceWhite)
+            val fixed16PrepareMs = elapsedMs(fixed16StartNs)
+            val queued = queueTextureReadback(
+                texture = fixed16,
+                textureWidth = fixed16Layout.atlasWidth,
+                textureHeight = fixed16Layout.atlasHeight,
+                atlasLayout = fixed16Layout,
+                encoding = StrengthReadbackEncoding.SINT16,
+                storage = allocatePixelPackBuffer(
+                    strengthFixed16ReadbackByteCount(capture),
+                    "MGC Spatial RGB Fixed16 noise source",
+                ),
+                label = "MGC Spatial RGB Fixed16 noise source",
+            )
+            return queueStrengthReadback(
+                capture = capture,
+                preparedFusedFixed16 = PreparedTextureReadback(
+                    byteCount = queued.storage.byteCount,
+                    queuedGpuReadback = queued,
+                    cpuBuffer = null,
+                    mode = queued.mode,
+                    targetBindMs = queued.targetBindMs,
+                    readSubmitMs = queued.readSubmitMs,
+                    totalSubmitMs = queued.totalSubmitMs + fixed16PrepareMs,
+                ),
+            )
         } finally {
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
             (intArrayOf(raw, converted, balanced, green) + sums).forEach { texture ->
@@ -6074,6 +7035,31 @@ internal class GlesMgcRawSpatialStacker(
         lensShadingHeight > 0 &&
         lensShading.size >= lensShadingWidth * lensShadingHeight * 4
 
+    private fun mapSpatialStrengthToOutputCoordinates(
+        source: MgcSpatialStrengthMap,
+    ): MgcSpatialStrengthMap {
+        val coveredSource = source.withIdentityBorder(width, height)
+        val targetWidth = ceilDiv(outputWidth, 4)
+        val targetHeight = ceilDiv(outputHeight, 4)
+        if (coveredSource.width == targetWidth && coveredSource.height == targetHeight) {
+            return coveredSource
+        }
+        val startNs = System.nanoTime()
+        val mapped = MgcSpatialStrengthMapScaler.scaleBilinear(
+            source = coveredSource,
+            targetWidth = targetWidth,
+            targetHeight = targetHeight,
+        )
+        PLog.i(
+            TAG,
+            "MGC Spatial strength coordinates mapped ${coveredSource.width}x${coveredSource.height} -> " +
+                "${targetWidth}x$targetHeight for native-grid RGB output " +
+                "backend=native-openmp took=" +
+                "${(System.nanoTime() - startNs) / 1_000_000L}ms",
+        )
+        return mapped
+    }
+
     private fun createNoiseLut(
         reference: FrameCalibration,
         current: FrameCalibration,
@@ -6178,6 +7164,75 @@ internal class GlesMgcRawSpatialStacker(
         return bayer16
     }
 
+    /** [referenceWhite] is the sensor white in the merge's Q14 domain divided by 16384. */
+    private fun renderRgbFixed16Planes(
+        sums: IntArray,
+        referenceWhite: Float,
+    ): Pair<Int, MgcSpatialStrengthAtlasLayout> {
+        val geometry = mgcSpatialDiagnosticGeometry(MgcSpatialOutputMode.RGB, width, height)
+        val maximumTextureSize = IntArray(1)
+        GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, maximumTextureSize, 0)
+        val layout = createMgcSpatialStrengthAtlasLayout(
+            planeWidth = geometry.fixed16Width,
+            planeHeight = geometry.fixed16Height,
+            planeCount = 3,
+            maximumTextureSize = maximumTextureSize[0],
+        )
+        val rgbFixed16 = createTexture(
+            layout.atlasWidth,
+            layout.atlasHeight,
+            GLES30.GL_R16I,
+            GLES30.GL_NEAREST,
+        )
+        val program = packRgbFixed16Program
+        GLES30.glUseProgram(program)
+        bindTexture(program, "uSumRed", 0, sums[0])
+        bindTexture(program, "uSumGreen", 1, sums[1])
+        bindTexture(program, "uSumBlue", 2, sums[2])
+        bindTexture(program, "uWeightSum", 3, sums[3])
+        uniform2i(program, "uSourceSize", width, height)
+        uniform2i(program, "uPlaneSize", geometry.fixed16Width, geometry.fixed16Height)
+        uniform1i(program, "uAtlasColumns", layout.columns)
+        uniform1f(program, "uSignalScale", 1f / referenceWhite)
+        draw(program, layout.atlasWidth, layout.atlasHeight, intArrayOf(rgbFixed16))
+        return rgbFixed16 to layout
+    }
+
+    private fun renderBayerFixed16Planes(accumulator: Int): Int {
+        // The lifted AOT consumes complete 8x8 Bayer-quad tiles (16x16 sensor
+        // pixels), including a clamped edge tile when the RAW size is odd.
+        val quadWidth = ceilDiv(width, 16) * 8
+        val quadHeight = ceilDiv(height, 16) * 8
+        val packedHeight = quadHeight * 4
+        val bayerFixed16 = createTexture(
+            quadWidth,
+            packedHeight,
+            GLES30.GL_R16I,
+            GLES30.GL_NEAREST,
+        )
+        GLES30.glUseProgram(packBayerFixed16Program)
+        bindTexture(packBayerFixed16Program, "uBayerAndWeight", 0, accumulator)
+        uniform2i(
+            packBayerFixed16Program,
+            "uSourceSize",
+            width,
+            height,
+        )
+        uniform2i(
+            packBayerFixed16Program,
+            "uQuadSize",
+            quadWidth,
+            quadHeight,
+        )
+        draw(
+            packBayerFixed16Program,
+            quadWidth,
+            packedHeight,
+            intArrayOf(bayerFixed16),
+        )
+        return bayerFixed16
+    }
+
     private fun readBayer16(bayer16: Int): ByteBuffer {
         val outputBytes = width.toLong() * height.toLong() * 2L
         val allocationStartNs = System.nanoTime()
@@ -6213,7 +7268,154 @@ internal class GlesMgcRawSpatialStacker(
         return output
     }
 
+    /**
+     * Uploads one RAW frame with sensor defects suppressed. The first upload of a run must be the
+     * reference frame: it produces the defect mask that every later upload, including the
+     * reference itself, is repaired with before any alignment, rejection or merge reads it.
+     */
     private fun uploadRaw(image: SafeImage, texture: Int, label: String) {
+        // Both slots are allocated with the reference upload, ahead of every per-frame transient
+        // texture range, so index-based transient releases can never reclaim a staging slot.
+        if (hotPixelStagingRaw[0] == 0) {
+            for (index in hotPixelStagingRaw.indices) {
+                hotPixelStagingRaw[index] = allocateTexture(
+                    TextureSpec(
+                        width = width,
+                        height = height,
+                        internalFormat = GLES30.GL_R16UI,
+                        filter = GLES30.GL_NEAREST,
+                    ),
+                )
+            }
+        }
+        val slot = hotPixelStagingSlot
+        hotPixelStagingSlot = 1 - slot
+        val staging = hotPixelStagingRaw[slot]
+        uploadRawPlane(image, staging, label)
+        if (hotPixelMask == 0) {
+            detectHotPixels(image, staging, label)
+        }
+        GLES30.glUseProgram(hotPixelSuppressProgram)
+        bindTexture(hotPixelSuppressProgram, "uRaw", 0, staging)
+        bindTexture(hotPixelSuppressProgram, "uHotPixelMask", 1, hotPixelMask)
+        uniform2i(hotPixelSuppressProgram, "uImageSize", width, height)
+        draw(hotPixelSuppressProgram, width, height, intArrayOf(texture))
+    }
+
+    private fun beginHotPixelSuppression(reference: RawStackFrame, noiseModel: RawNoiseModel) {
+        check(supportsComputePrograms) {
+            "MGC RAW hot-pixel detection requires the GLES 3.1 compute baseline"
+        }
+        if (hotPixelDetectProgram == 0) {
+            hotPixelDetectProgram = linkComputeProgram(
+                RawHotPixelShaders.DETECT,
+                "mgc_raw_hot_pixel_detect",
+            )
+            hotPixelResolveProgram = linkComputeProgram(
+                RawHotPixelShaders.RESOLVE,
+                "mgc_raw_hot_pixel_resolve",
+            )
+            hotPixelSuppressProgram = linkProgram(
+                RawHotPixelShaders.SUPPRESS,
+                "mgc_raw_hot_pixel_suppress",
+            )
+        }
+        hotPixelReference = HotPixelReference(
+            image = reference.image,
+            blackLevel = canonicalBlackLevelForFrame(reference),
+            noiseModel = noiseModel,
+        )
+        hotPixelMask = 0
+    }
+
+    /** Run-scoped textures that phase arenas must keep while RAW frames can still be uploaded. */
+    private fun hotPixelSuppressionTextures(): IntArray =
+        (hotPixelStagingRaw + hotPixelMask).filter { it != 0 }.toIntArray()
+
+    /**
+     * Called by the final arena handoffs, which delete every texture but their output: no RAW
+     * upload follows, so the mask and staging ids die with the arena and a late upload fails the
+     * reference check instead of touching a deleted texture.
+     */
+    private fun endHotPixelSuppression() {
+        check(hotPixelSuppressionTextures().none(textures::contains)) {
+            "Hot-pixel suppression textures must be released with the final arena"
+        }
+        hotPixelReference = null
+        hotPixelMask = 0
+        hotPixelStagingRaw.fill(0)
+        hotPixelStagingSlot = 0
+    }
+
+    private fun detectHotPixels(image: SafeImage, rawTexture: Int, label: String) {
+        val reference = checkNotNull(hotPixelReference) {
+            "$label: hot-pixel suppression was not started for this run"
+        }
+        check(image === reference.image) {
+            "$label: the hot-pixel mask must be detected on the reference frame"
+        }
+        val packedWidth = ceilDiv(width, 4)
+        val maskSpec = TextureSpec(
+            width = packedWidth,
+            height = height,
+            internalFormat = GLES30.GL_RGBA8UI,
+            filter = GLES30.GL_NEAREST,
+        )
+        val isolatedMask = allocateTexture(maskSpec)
+        val resolvedMask = allocateTexture(maskSpec)
+        val groupsX = GlesComputeWorkGroup.imageGroupCount(packedWidth)
+        val groupsY = GlesComputeWorkGroup.imageGroupCount(height)
+        val shot = reference.noiseModel.normalizedShotNoiseForShader(cfaPattern)
+        val read = reference.noiseModel.normalizedReadNoiseForShader(cfaPattern)
+
+        fun bindDetectionInputs(program: Int) {
+            GLES30.glUseProgram(program)
+            bindTexture(program, "uRawTexture", 0, rawTexture)
+            uniform2i(program, "uImageSize", width, height)
+            uniform2i(program, "uGlobalOrigin", 0, 0)
+            uniform1i(program, "uCfaPattern", cfaPattern.mod(4))
+            uniform4fv(program, "uBlackLevel", reference.blackLevel)
+            uniform1f(program, "uWhiteLevel", sensorWhiteLevel)
+            // Canonical R, Gr, Gb, B -> the shader's per-color R, G, B model.
+            uniform3f(program, "uNoiseSlope", shot[0], 0.5f * (shot[1] + shot[2]), shot[3])
+            uniform3f(program, "uNoiseOffset", read[0], 0.5f * (read[1] + read[2]), read[3])
+        }
+
+        bindDetectionInputs(hotPixelDetectProgram)
+        GLES31.glBindImageTexture(
+            0, isolatedMask, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA8UI,
+        )
+        GLES31.glDispatchCompute(groupsX, groupsY, 1)
+        GLES31.glMemoryBarrier(GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
+
+        bindDetectionInputs(hotPixelResolveProgram)
+        GLES31.glBindImageTexture(
+            0, isolatedMask, 0, false, 0, GLES31.GL_READ_ONLY, GLES30.GL_RGBA8UI,
+        )
+        GLES31.glBindImageTexture(
+            1, resolvedMask, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA8UI,
+        )
+        GLES31.glDispatchCompute(groupsX, groupsY, 1)
+        // The suppression pass consumes the resolved mask through a sampler.
+        GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
+        for (unit in 0..1) {
+            GLES31.glBindImageTexture(
+                unit, 0, 0, false, 0, GLES31.GL_READ_ONLY, GLES30.GL_RGBA8UI,
+            )
+        }
+        checkGlError("$label hot-pixel detection")
+        releaseOwnedTexture(isolatedMask, "hot-pixel isolated mask")
+        hotPixelMask = resolvedMask
+        PLog.i(
+            TAG,
+            "MGC RAW hot-pixel mask detected on $label size=${width}x$height " +
+                "cfa=${cfaPattern.mod(4)} black=${reference.blackLevel.contentToString()} " +
+                "white=$sensorWhiteLevelCode shot=${shot.contentToString()} " +
+                "read=${read.contentToString()}",
+        )
+    }
+
+    private fun uploadRawPlane(image: SafeImage, texture: Int, label: String) {
         val plane = image.planes.firstOrNull()
             ?: throw IllegalArgumentException("$label has no RAW plane")
         require(plane.pixelStride == RAW_BYTES_PER_PIXEL) {
@@ -6473,6 +7675,7 @@ internal class GlesMgcRawSpatialStacker(
                 textureSpecs.remove(texture)
             }
         }
+        endHotPixelSuppression()
         checkGlError("release MGC Sabre merge texture arena")
         PLog.i(
             SABRE_TAG,
@@ -6542,6 +7745,7 @@ internal class GlesMgcRawSpatialStacker(
                 textureSpecs.remove(texture)
             }
         }
+        endHotPixelSuppression()
         checkGlError("release MGC Spatial RGB $label fusion texture arena")
         PLog.i(
             TAG,
@@ -6572,6 +7776,9 @@ internal class GlesMgcRawSpatialStacker(
             retained += capture.alignmentAtlas
             retained += capture.rejectionAtlas
         }
+        // The RGB merge re-uploads every frame after this boundary, so the run's defect mask and
+        // its upload staging stay alive until the fusion output handoff.
+        hotPixelSuppressionTextures().forEach(retained::add)
         retained.remove(0)
         check(retained.all(textures::contains)) {
             "RGB persistent temporal resource is not owned by the stacker"
@@ -6638,6 +7845,7 @@ internal class GlesMgcRawSpatialStacker(
             GLES30.GL_R16UI -> 2
             GLES30.GL_R32F,
             GLES30.GL_RG16F,
+            GLES30.GL_RGBA8UI,
             GLES30.GL_RGB10_A2 -> 4
             GLES30.GL_RGB16UI -> 6
             GLES30.GL_RGBA16F,
@@ -7021,8 +8229,6 @@ internal class GlesMgcRawSpatialStacker(
 
     private fun release() {
         if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-            mergeNoise?.release()
-            mergeNoise = null
             noiseLutCache.clear()
             globalAlignment?.release()
             globalAlignment = null
@@ -7069,6 +8275,13 @@ internal class GlesMgcRawSpatialStacker(
         ownsEglContext = false
         supportsComputePrograms = false
         supportsComputeReadback = false
+        hotPixelDetectProgram = 0
+        hotPixelResolveProgram = 0
+        hotPixelSuppressProgram = 0
+        hotPixelReference = null
+        hotPixelMask = 0
+        hotPixelStagingRaw.fill(0)
+        hotPixelStagingSlot = 0
     }
 
     private fun canonicalChannelAtPhase(phase: Int): Int {
