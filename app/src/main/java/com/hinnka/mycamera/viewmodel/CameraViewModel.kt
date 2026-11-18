@@ -42,6 +42,7 @@ import com.hinnka.mycamera.lut.BaselineColorCorrectionTarget
 import com.hinnka.mycamera.lut.BakedLutExporter
 import com.hinnka.mycamera.lut.LutConfig
 import com.hinnka.mycamera.lut.LutConverter
+import com.hinnka.mycamera.lut.sortLutsByUserOrder
 import com.hinnka.mycamera.lut.LutInfo
 import com.hinnka.mycamera.lut.creator.LutGenerator
 import com.hinnka.mycamera.lut.film.FilmLutFactory
@@ -563,7 +564,6 @@ private data class CameraFeatureUpdate(
     val rawBaselineLutId: SettingValue<String?>? = null,
     val activePresetId: SettingValue<String?>? = null,
     val useMultipleExposure: SettingValue<Boolean>? = null,
-    val nightVision: SettingValue<Boolean>? = null
 )
 
 /**
@@ -1004,10 +1004,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         var desiredUseRawMax = prefs.useRawMax
         var desiredUseMultipleExposure = prefs.useMultipleExposure
         var desiredRawRenderingEngine = prefs.rawRenderingEngine
-        var desiredNightVision = prefs.nightVisionMode
 
         update.useRaw?.let { desiredUseRaw = it.value }
-        update.nightVision?.let { desiredNightVision = it.value }
         update.useJpgMax?.let { desiredUseJpgMax = it.value }
         update.useRawMax?.let { desiredUseRawMax = it.value }
         update.useMultipleExposure?.let { desiredUseMultipleExposure = it.value }
@@ -1033,19 +1031,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             desiredUseJpgMax = false
             desiredUseRawMax = false
         }
-        // 夜视模式与 RAW、多重曝光互斥：显式开启 RAW 或多重曝光时退出夜视，否则夜视优先。
-        if (update.useRaw?.value == true || update.useRawMax?.value == true ||
-            update.useMultipleExposure?.value == true
-        ) {
-            desiredNightVision = false
-        }
-        if (desiredNightVision) {
-            desiredUseRaw = false
-            desiredUseMultipleExposure = false
-        }
         // 专业模式与 HDR+ 是同一个拍摄能力，不再保留可独立关闭的状态。
         desiredUseRawMax = desiredUseRaw
-        val activeUseJpgMax = (desiredUseJpgMax || desiredNightVision) && !desiredUseRaw
+        val activeUseJpgMax = desiredUseJpgMax && !desiredUseRaw
         if (activeUseJpgMax && prefs.useLivePhoto) {
             cameraController.setUseLivePhoto(false)
             userPreferencesRepository.update { useLivePhoto = false }
@@ -1110,9 +1098,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             desiredMultiFrameOutputScale != currentState.multiFrameOutputScale
         ) {
             cameraController.setMultiFrameOutputScale(desiredMultiFrameOutputScale)
-        }
-        if (desiredNightVision != currentState.nightVisionEnabled) {
-            cameraController.setNightVisionEnabled(desiredNightVision)
         }
 
         if (captureModeWillChange) {
@@ -1192,9 +1177,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             if (update.useRaw != null || desiredUseRaw != prefs.useRaw) useRaw = desiredUseRaw
             if (update.useJpgMax != null || desiredUseJpgMax != prefs.useJpgMax) useJpgMax = desiredUseJpgMax
             if (update.useRawMax != null || desiredUseRawMax != prefs.useRawMax) useRawMax = desiredUseRawMax
-            if (update.nightVision != null || desiredNightVision != prefs.nightVisionMode) {
-                nightVisionMode = desiredNightVision
-            }
             update.ultraHdrGainMapEnabled?.let { ultraHdrGainMapEnabled = it.value }
             if (update.useMultipleExposure != null || desiredUseMultipleExposure != prefs.useMultipleExposure) {
                 useMultipleExposure = desiredUseMultipleExposure
@@ -1443,11 +1425,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             } else availableLutList
         }
 
-    // LUT 预览图缓存（lutId -> 预览Bitmap）
+    // 未套引擎和滤镜的 ISP 预览帧，供滤镜与预设缩略图共用。
     var previewThumbnail by mutableStateOf<Bitmap?>(null)
 
-    // 是否正在生成预览
-    private var isGeneratingPreviews = false
+    // 新请求使先前相机/拍摄模式的异步回调失效。
+    private var thumbnailGeneration = 0L
+    var presetThumbnailInput by mutableStateOf<com.hinnka.mycamera.lut.PresetThumbnailInput?>(null)
+        private set
 
     // 边框相关状态
     var currentFrameId: String? by mutableStateOf(null)
@@ -1742,6 +1726,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 image.close()
             } else {
                 burstImageCount++
+                contentRepository.recordLutCapture(settings.lutId)
                 CaptureProcessingQueue.enqueue(listOf(image)) {
                     val context = getApplication<Application>()
                     if (GalleryManager.loadMetadata(context, photoId) == null) {
@@ -1791,6 +1776,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             if (settings == null) {
                 photo.frames.forEach { it.image.close() }
             } else {
+                // 每次完成的拍摄仅计一次，HDR / 多帧合成不按输入帧数累加。
+                contentRepository.recordLutCapture(settings.lutId)
                 val shotSettings = settings
                 shotSettings.state = photo.state
                 if (photo.state.useLivePhoto) {
@@ -1932,9 +1919,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 if (currentCameraState.multiFrameOutputScale != effectiveMultiFrameOutputScale) {
                     cameraController.setMultiFrameOutputScale(effectiveMultiFrameOutputScale)
                 }
-                if (currentCameraState.nightVisionEnabled != it.nightVisionMode) {
-                    cameraController.setNightVisionEnabled(it.nightVisionMode)
-                }
                 if (
                     currentCameraState.jpgMultiFrameDenoiseFrameCount !=
                     it.jpgMultiFrameDenoiseFrameCount
@@ -2030,12 +2014,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             contentRepository.availableLuts.combine(
                 userPreferencesRepository.userPreferences.map { it.filterOrder }
             ) { luts, order ->
-                if (order.isEmpty()) {
-                    luts
-                } else {
-                    val orderMap = order.withIndex().associate { it.value to it.index }
-                    luts.sortedBy { orderMap[it.id] ?: Int.MAX_VALUE }
-                }
+                sortLutsByUserOrder(luts, order)
             }.collect { sortedLuts ->
                 availableLutList = sortedLuts
             }
@@ -2210,7 +2189,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraController.setJpgMultiFrameDenoiseFrameCount(
                     prefs.jpgMultiFrameDenoiseFrameCount
                 )
-                cameraController.setNightVisionEnabled(prefs.nightVisionMode)
                 cameraController.setHdrPlusMergeMode(prefs.hdrPlusMergeMode)
                 cameraController.setHdrPlusFrameCount(prefs.hdrPlusFrameCount)
                 cameraController.setUseJpgMaxHdrComposition(prefs.useJpgMaxHdrComposition)
@@ -3360,7 +3338,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             vibrationHelper.vibrate()
         }
 
+        val capturedLutId = currentLutId.value
         glSurfaceView?.capturePreviewFrame { bitmap ->
+            contentRepository.recordLutCapture(capturedLutId)
             viewModelScope.launch {
                 saveVideoSnapshot(bitmap)
             }
@@ -3618,18 +3598,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setCaptureMode(mode: CaptureMode) {
-        setShootingMode(mode, useRaw = null, nightVision = state.value.nightVisionEnabled)
+        setShootingMode(mode, useRaw = null)
     }
 
     /**
-     * Applies the shooting mode selection (professional / photo / night vision / video) as one
+     * Applies the shooting mode selection (professional / photo / video) as one
      * ordered operation.
      *
      * RAW is updated before leaving video mode so the public camera state never passes through
      * the other photo mode (VIDEO -> PROFESSIONAL -> PHOTO, for example). The capture-mode
      * change then owns the single camera restart required by the operation.
      */
-    fun setShootingMode(mode: CaptureMode, useRaw: Boolean?, nightVision: Boolean) {
+    fun setShootingMode(mode: CaptureMode, useRaw: Boolean?) {
         if (state.value.videoRecordingState.isRecording ||
             state.value.videoRecordingState.isProcessing
         ) {
@@ -3639,16 +3619,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         shootingModeSwitchJob?.cancel()
         val rawNeedsUpdate = useRaw != null &&
             (state.value.useRaw != useRaw || userPreferencesRepository.current.useRaw != useRaw)
-        val nightVisionNeedsUpdate = state.value.nightVisionEnabled != nightVision ||
-            userPreferencesRepository.current.nightVisionMode != nightVision
-        if (state.value.captureMode == mode && !rawNeedsUpdate && !nightVisionNeedsUpdate) return
+        if (state.value.captureMode == mode && !rawNeedsUpdate) return
 
         shootingModeSwitchJob = viewModelScope.launch {
             applyCameraFeatureUpdate(
                 CameraFeatureUpdate(
                     captureMode = SettingValue(mode),
                     useRaw = useRaw?.let(::SettingValue),
-                    nightVision = SettingValue(nightVision),
                 )
             )
         }
@@ -4310,30 +4287,49 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     /**
      * 从相机捕获预览帧并生成所有 LUT 的预览图
      */
+    fun clearLookThumbnails() {
+        ++thumbnailGeneration
+        previewThumbnail = null
+        presetThumbnailInput = null
+    }
+
     fun generateThumbnail(onGenerated: ((Bitmap?) -> Unit)? = null) {
-        val isGeneralPreviewRequest = onGenerated == null
-        if (isGeneralPreviewRequest && isGeneratingPreviews) {
-            PLog.d(TAG, "Already generating previews, skipping")
+        clearLookThumbnails()
+        val generation = thumbnailGeneration
+        val glView = glSurfaceView
+        if (glView == null) {
+            onGenerated?.invoke(null)
             return
         }
-
-        if (isGeneralPreviewRequest) isGeneratingPreviews = true
-
-        val glView = glSurfaceView
-        if (glView != null) {
-            val thumbnailRotation = capturePreviewThumbnailRotation()
+        val cameraState = state.value
+        val prefs = userPreferencesRepository.current
+        val professional = cameraState.captureMode == CaptureMode.PHOTO &&
+            cameraState.useRaw && cameraState.isRawSupported && !prefs.phantomMode
+        val lensId = cameraState.currentCameraId
+        val thumbnailRotation = capturePreviewThumbnailRotation()
+        cameraController.captureEnginePreviewSource { cameraSource ->
             glView.captureOriginalPreviewFrame { bitmap ->
-                val thumbnail = bitmap?.let {
-                    rotatePreviewBitmapForCapture(it, thumbnailRotation)
+                viewModelScope.launch {
+                    if (generation != thumbnailGeneration) {
+                        bitmap?.recycle()
+                        onGenerated?.invoke(null)
+                        return@launch
+                    }
+                    val thumbnail = bitmap?.let { rotatePreviewBitmapForCapture(it, thumbnailRotation) }
+                    previewThumbnail = thumbnail
+                    presetThumbnailInput = thumbnail?.let {
+                        com.hinnka.mycamera.lut.PresetThumbnailInput(
+                            bitmap = it,
+                            professional = professional,
+                            camera = cameraSource,
+                            lensId = lensId,
+                            filmTunings = prefs.rawSpectralFilmTuningsByStock.toMap(),
+                            tone = prefs.rawToneMappingParameters,
+                        )
+                    }
+                    onGenerated?.invoke(thumbnail)
                 }
-                previewThumbnail = thumbnail
-                onGenerated?.invoke(thumbnail)
-                if (isGeneralPreviewRequest) isGeneratingPreviews = false
             }
-        } else {
-            previewThumbnail = null
-            onGenerated?.invoke(null)
-            if (isGeneralPreviewRequest) isGeneratingPreviews = false
         }
     }
 
@@ -5956,7 +5952,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     rawMaxHdrFusionEnabled = rawMaxHdrFusionEnabled,
                     rawMaxSpatialOutputMode = rawSpatialOutputMode,
                     rawMaxMergeMethod = rawMaxMergeMethod,
-                    nightVision = settings.state.isNightVisionActive,
                 )
             }
             PLog.d(TAG, "Image saved: $photoId, LUT: $lutIdToSave, Frame: $frameIdToSave")

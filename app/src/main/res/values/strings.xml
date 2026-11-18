@@ -25,7 +25,6 @@
     <string name="take_photo">Take Photo</string>
     <string name="capture_mode_professional">Pro</string>
     <string name="capture_mode_photo">Photo</string>
-    <string name="capture_mode_night_vision">Night</string>
     <string name="capture_mode_video">Video</string>
 
     <!-- Exposure Controls -->
@@ -1528,4 +1527,7 @@
     <string name="settings_video_input_yuv">App processing</string>
     <string name="settings_video_nr_yuv_description">App processing does not support High quality noise reduction. Fast is used instead when High quality is selected.</string>
     <string name="settings_oppo_super_stabilization_yuv_disabled">Unavailable with App processing. Switch to System processing to use Ultra Steady.</string>
+    <string name="frequent_filters">Frequent</string>
+    <string name="camera_looks_more">More</string>
+    <string name="camera_looks_collapse">Collapse</string>
 </resources>
