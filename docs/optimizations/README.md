@@ -26,6 +26,7 @@ Folder khusus untuk mendokumentasikan semua perubahan optimisasi pada fork ini
 | 2026-11-07 | [Fitur: ikon disable-all-effects top bar](2026-11-07-disable-all-effects.md) | `4abbf162d` |
 | 2026-11-07 | [Zoom control: label x + chip 0.5x/1x/2x](2026-11-07-zoom-control.md) | `cf9ff1d3b` |
 | 2026-11-07 | [Film Library → LUT on-demand](2026-11-07-film-library-lut.md) | `466cadfc8` |
+| 2026-11-18 | [Merge upstream ecab71a7f (11 commit)](2026-11-18-merge-upstream-ecab71a7f.md) | `0acb10329` |
 
 ## Kandidat berikutnya (belum dikerjakan)
 
