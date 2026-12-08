@@ -1,0 +1,74 @@
+# Merge upstream `7d929e9b2` (131 commit, 1.29.3.1)
+
+**Tanggal:** 2026-12-08
+**Commit:** `ee3d4d5ed` — merge: upstream main 7d929e9b2 (1.29.3.1) into personal/optimize
+**Range upstream:** `ecab71a7f..7d929e9b2` (571 file, +64.161 / −47.483)
+
+---
+
+## Context
+
+Pengecekan upstream (`cek upstream`) menemukan **131 commit** baru, tag
+`1.29.0` … `1.29.3.1`, versionCode **177**, versionName **1.29.3.1**.
+Ini batch terbesar sejauh ini: rework pipeline RAW + portrait + UI look.
+
+Fitur utama upstream:
+- RAW baru: RAW HDR + color gainmap, RAW preview GPU/hdrnet, tuning profile
+  per sensor-size & per-lensa (JSONC), exposure meter baru, ML AE,
+  Fast Moments metering, zero shutter lag, ultra high res mode, RAW
+  denoise luma/chroma diport ke GLES
+- Portrait: depth model import (TFLite) + Apple Depth Pro 2, lens blur
+  focal matte, bokeh focus scoring, aperture fisik Xiaomi 14U
+- Spektrafilm optical simulation + tuning emulsion; preset/creative look
+  state terpadu (`CameraLutLook`)
+- UI: blur panel kamera/gallery, quick settings sheet redesign, look
+  carousel, edit preview GPU 60fps, color recipe panel baru
+- Device: Xiaomi 17 Ultra (optical zoom + high-res RAW), Nikon NEF
+- Lain: video torch toggle, video frame snapshot, custom capture
+  template/intent, live photo format selection, Spanish + Russian
+
+## Resolusi konflik (9 file)
+
+| File | Resolusi |
+|---|---|
+| `.gitignore` | gabung `/dist/` + `/tools/dcp_lut/output` |
+| `assets/luts/config.json` | ambil kurasi upstream (folder `digital/`+`film/`+`log/`), **semua `isVip` → false** (keputusan personal: LUT gratis), lalu tambah 4 `.cube` kita yang unik (Velvia 50, Tri-X 400, Superia 400, Provia 100F) |
+| `assets/luts/portra400.cube`, `gold200.cube` | **dihapus** — duplikat dari `film/Portra400.plut` + `Gold200.plut` upstream; id `film_kodak_portra_400` / `film_kodak_gold_200` tetap ada (seleksi user tidak pecah) |
+| `cpp/dng_hdrnet_pgtm_jni.cpp` | ambil versi upstream — fungsi `nativeEvaluateDisplayLinearLumaGrid` (tempat OMP kita) dihapus upstream, pipeline HDRNet pindah |
+| `camera/Camera2Controller.kt` | 4 hunk: throttle telemetri kita ditulis ulang di atas arsitektur baru (`updateWhiteBalanceFromPreview`), `createOutputConfiguration(bindPhysical)` dipertahankan (video logical session), `retryPhotoSessionAfterRawFailure` upstream ditambah, guard `VIDEO` + `ultraHighResolutionAttempt` digabung, dedupe publish zoom dipertahankan |
+| `ui/camera/CameraScreen.kt` | `effectsActive` diadaptasi ke model baru (`currentLutLook.recipe.toEffectParams()`), `targetLensType` upstream dipertahankan |
+| `ui/camera/CameraTopBar.kt` | tombol disable-effects dipindah ke `VideoActionIcon` upstream (satu baris dengan switch kamera + settings) |
+| `ui/camera/ZoomControlBarVerticel.kt` | dual readout `x · mm` dipertahankan, pakai formatter bersama `zoomRatioToFocalLength` (helper lokal `zoomRatioToFocalLengthV` dihapus upstream) |
+| `ui/settings/FilterManagementScreen.kt` | preview grid dipertahankan, `lazyListState` ganda dibuang (upstream mendefinisikan ulang per-kategori), import `frequentLuts` dibuang (kategori Frequent dihapus upstream), `DIGITAL_LUT_CATEGORY` diimpor |
+| `viewmodel/GalleryViewModel.kt` | `snapshotEditRecipe` kita dihapus upstream → prefetch cache `prefetchedLutRecipes` dipindah ke `loadEditLutRecipe` |
+
+## Perbaikan pasca-merge (compile error)
+
+- `CameraViewModel.disableAllEffects()`: `currentLutId`/`activeEffectParams`
+  sudah tidak ada → pakai `currentLutLook.value.id`; reset efek di slot
+  `"none"` + reload look bila sedang None. `activeEffectParams` pref dihapus
+  dari model.
+- `CameraScreen.effectsActive`: pakai `currentLutLook.recipe.toEffectParams().isDefault()`.
+
+## Dampak
+
+- `assembleDefaultRelease` **SUCCESS** (3m 20s).
+- APK: **70.00 MB** (naik dari 60.43 MB) — model portrait/depth + asset
+  pipeline RAW baru.
+- Build personal kini membawa seluruh fitur 1.29.3.1 di atas fitur personal.
+
+## Risiko & batasan
+
+- Arsitektur creative-look berubah total (`currentLutLook`), jadi perilaku
+  disable-all-effects diuji ulang secara logika, **belum di perangkat**.
+- `config.json` dikurasi ulang: LUT lama non-Film (Hasselblad, Ricoh,
+  Pentax, Astia, dst.) dihapus upstream; hanya 26 upstream + 4 cube kita.
+- Semua LUT Film upstream di-`isVip` false (upstream aslinya VIP) sesuai
+  kebijakan personal; badge VIP tetap hanya aktif di flavor `google`.
+- Perangkat belum di-install ulang (sesuai permintaan: merge tanpa install).
+
+## Yang sengaja dilewati
+
+- Worktree `PhotonCamera-upstream` (`upstream-build`) masih di `51a38020d`;
+  rebuild APK upstream pembanding belum dilakukan.
+- `dist/PhotonCamera-upstream-default-release.apk` belum diperbarui.
