@@ -45,6 +45,9 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -94,9 +97,13 @@ import com.hinnka.mycamera.utils.DeviceUtil
 import com.hinnka.mycamera.utils.PLog
 import com.hinnka.mycamera.viewmodel.GalleryTab
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import me.saket.telephoto.ExperimentalTelephotoApi
+import me.saket.telephoto.zoomable.DynamicZoomSpec
+import me.saket.telephoto.zoomable.OverzoomEffect
+import me.saket.telephoto.zoomable.ZoomLimit
+import me.saket.telephoto.zoomable.ZoomableState
 import me.saket.telephoto.zoomable.ZoomSpec
-import me.saket.telephoto.zoomable.coil.ZoomableAsyncImage
-import me.saket.telephoto.zoomable.rememberZoomableImageState
 import me.saket.telephoto.zoomable.rememberZoomableState
 import kotlinx.coroutines.withContext
 import me.saket.telephoto.zoomable.DoubleClickToZoomListener
@@ -110,6 +117,7 @@ private val GalleryToolbarSurface = Color(0xFF0E0E0E)
 private val GalleryToolbarButton = Color(0xFF242424)
 private val GalleryToolbarContent = Color(0xFFF2F2F2)
 private val GallerySheetSurface = Color(0xFF171717)
+private const val GALLERY_MAX_NATIVE_ZOOM = 10f
 
 private class VideoPreviewHandle {
     private var activeLease: Lease? = null
@@ -338,19 +346,21 @@ fun GalleryDetailScreen(
     }
 
     val currentPhoto = photos.getOrNull(pagerState.currentPage)
-    val isCurrentPhotoProcessing = currentPhoto?.id?.let(processingPhotos::containsKey) == true
+    val currentProcessingPhoto = currentPhoto?.id?.let(processingPhotos::get)
+    val isCurrentPhotoProcessing = currentProcessingPhoto != null
+    val canViewCurrentPhoto = currentPhoto != null && currentProcessingPhoto?.isDisplayReady != false
 
-    LaunchedEffect(currentPhoto?.id, isCurrentPhotoProcessing) {
+    LaunchedEffect(currentPhoto?.id, isCurrentPhotoProcessing, canViewCurrentPhoto) {
         if (isCurrentPhotoProcessing) {
             isZoomed = false
             showDeleteDialog = false
-            showInfoDialog = false
             showExportDialog = false
             showVideoExportConfirmDialog = false
             showMoreSheet = false
             showAestheticSheet = false
             showHdrStrengthPanel = false
         }
+        if (!canViewCurrentPhoto) showInfoDialog = false
     }
 
     LaunchedEffect(showVideoExportConfirmDialog, currentPhoto?.id) {
@@ -382,9 +392,9 @@ fun GalleryDetailScreen(
     } == true
     var displayPhotoSize by remember(currentPhoto?.id) { mutableLongStateOf(currentPhoto?.size ?: 0L) }
 
-    LaunchedEffect(currentPhoto?.id, currentPhoto?.size, currentPhoto?.uri, currentPhoto?.sourceUri, isCurrentPhotoProcessing) {
-        if (isCurrentPhotoProcessing) return@LaunchedEffect
-        val photo = currentPhoto ?: return@LaunchedEffect
+    LaunchedEffect(currentPhoto?.id, currentPhoto?.size, currentPhoto?.uri, currentPhoto?.sourceUri, canViewCurrentPhoto) {
+        if (!canViewCurrentPhoto) return@LaunchedEffect
+        val photo = currentPhoto
         displayPhotoSize = photo.size
         if (displayPhotoSize > 0L) return@LaunchedEffect
 
@@ -546,7 +556,7 @@ fun GalleryDetailScreen(
                             )
                         }
                     }
-                    IconButton(onClick = { showInfoDialog = true }, enabled = !isCurrentPhotoProcessing, modifier = Modifier.autoRotate()) {
+                    IconButton(onClick = { showInfoDialog = true }, enabled = canViewCurrentPhoto, modifier = Modifier.autoRotate()) {
                         Icon(
                             imageVector = Icons.Default.Info,
                             contentDescription = stringResource(if (currentPhoto?.isVideo == true) R.string.video_info else R.string.photo_info),
@@ -732,14 +742,15 @@ fun GalleryDetailScreen(
                                     } else {
                                         val forceSystemOrigin = viewModel.selectedTab == GalleryTab.SYSTEM &&
                                             photo.relatedPhoto == null
-                                        ZoomableImage(
+                                        GalleryDetailImage(
                                             photo = photo,
                                             colorSpace = currentColorSpace,
                                             showOrigin = showOrigin || forceSystemOrigin,
                                             isActive = page == pagerState.currentPage,
                                             isScrollInProgress = pagerState.isScrollInProgress,
                                             viewModel = viewModel,
-                                            showRawBadge = photo.isImage && viewModel.isRawMedia(photo),
+                                            showRawBadge = photo.isImage &&
+                                                (processingPhoto?.isRawSource == true || viewModel.isRawMedia(photo)),
                                             onZoomChange = { zoomed ->
                                                 if (page == pagerState.currentPage) {
                                                     isZoomed = zoomed
@@ -1037,7 +1048,7 @@ fun GalleryDetailScreen(
     }
 
     // 照片信息对话框
-    if (showInfoDialog && currentPhoto != null && !isCurrentPhotoProcessing) {
+    if (showInfoDialog && currentPhoto != null && canViewCurrentPhoto) {
         val infoPhoto = currentPhoto.relatedPhoto ?: currentPhoto
         val infoMetadata = infoPhoto.metadata ?: currentPhoto.metadata
         AlertDialog(
@@ -1863,12 +1874,9 @@ private fun VideoDetailPlayer(
     }
 }
 
-/**
- * 可缩放的图片组件
- * 使用 Telephoto 库支持大尺寸图片查看
- */
+@OptIn(ExperimentalTelephotoApi::class)
 @Composable
-private fun ZoomableImage(
+private fun GalleryDetailImage(
     photo: MediaData,
     colorSpace: MutableState<ColorSpace?>,
     showOrigin: Boolean,
@@ -1880,109 +1888,152 @@ private fun ZoomableImage(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-
-    var isLoading by remember { mutableStateOf(true) }
-    val maxZoom = max(photo.width, photo.height) / 500f
-    val zoomableState = rememberZoomableImageState(
-        zoomableState = rememberZoomableState(zoomSpec = ZoomSpec(maxZoomFactor = maxZoom))
+    val displayPhoto = if (viewModel.selectedTab == GalleryTab.SYSTEM) photo.relatedPhoto ?: photo else photo
+    val metadata = displayPhoto.metadata ?: photo.metadata
+    val refreshKey = viewModel.photoRefreshKeys[displayPhoto.id] ?: 0L
+    val isSettledActive = isActive && !isScrollInProgress
+    val previewMaxEdge = if (isSettledActive) 4096 else 1024
+    val useHdrScreenMode by rememberPreference(UserPreferences::useHdrScreenMode)
+    val allowHdrWindow = useHdrScreenMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+        !DeviceUtil.isHarmonyOS && LocalConfiguration.current.isScreenHdr
+    val photoLongEdge = max(
+        metadata?.width?.takeIf { it > 0 } ?: displayPhoto.width,
+        metadata?.height?.takeIf { it > 0 } ?: displayPhoto.height,
     )
-
-    LaunchedEffect(zoomableState.zoomableState.zoomFraction) {
-        onZoomChange((zoomableState.zoomableState.zoomFraction ?: 0f) > 0.01f)
+    val zoomSpec = remember(photoLongEdge) {
+        DynamicZoomSpec { inputs ->
+            ZoomSpec(
+                maximum = ZoomLimit(photoLongEdge * GALLERY_MAX_NATIVE_ZOOM / inputs.unscaledContentSize.maxDimension, OverzoomEffect.Disabled),
+            )
+        }
+    }
+    val zoom = rememberZoomableState(zoomSpec, autoApplyTransformations = false)
+    val isZoomed by remember(zoom) { derivedStateOf { zoom.relativeImageZoom() > 1.01f } }
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    var touchInProgress by remember { mutableStateOf(false) }
+    val doubleTap = remember(zoom, photoLongEdge) {
+        DoubleClickToZoomListener { state, centroid ->
+            val transformation = state.contentTransformation
+            if (!transformation.isSpecified) return@DoubleClickToZoomListener
+            val fittedEdge = (state.detailImageBounds().size.maxDimension / state.relativeImageZoom())
+            if (fittedEdge <= 0f) return@DoubleClickToZoomListener
+            val initialScale = transformation.scaleMetadata.initialScale
+            val fitScale = max(initialScale.scaleX, initialScale.scaleY)
+            val tapZoom = max(3f, photoLongEdge / fittedEdge)
+            DoubleClickToZoomListener.cycle(tapZoom * fitScale).onDoubleClick(state, centroid)
+        }
     }
 
-    Box(
-        modifier = modifier.fillMaxSize(),
-        contentAlignment = Alignment.Center
-    ) {
-        val displayPhoto = if (viewModel.selectedTab == GalleryTab.SYSTEM) {
-            photo.relatedPhoto ?: photo
-        } else {
-            photo
-        }
-        // 使用 hashCode() 代替 toJson() 序列化，避免 composition 时做 JSON 序列化
-        val metadataHash = remember(displayPhoto.metadata, photo.metadata) {
-            displayPhoto.metadata?.hashCode() ?: photo.metadata?.hashCode() ?: 0
-        }
+    LaunchedEffect(isActive, isZoomed) {
+        if (isActive) onZoomChange(isZoomed)
+    }
 
-        var bitmap by remember { mutableStateOf<Bitmap?>(null) }
-        var hdrBitmap by remember { mutableStateOf<Bitmap?>(null) }
-        var showHdr by remember { mutableStateOf(false) }
-        val hdrAlpha by animateFloatAsState(
-            targetValue = if (showHdr) 1f else 0f,
-            animationSpec = tween(durationMillis = 750, easing = LinearOutSlowInEasing),
-            label = "hdrFadeIn"
-        )
-        val refreshKey = viewModel.photoRefreshKeys[displayPhoto.id] ?: 0L
-        val isSettledActive = isActive && !isScrollInProgress
-        val previewMaxEdge = if (isSettledActive) 4096 else 1024
-
-        LaunchedEffect(displayPhoto.id, metadataHash, showOrigin, refreshKey, isSettledActive) {
-            isLoading = bitmap == null
-            bitmap = viewModel.getPreviewBitmap(
-                displayPhoto,
-                showOrigin = showOrigin,
-                ignoreDenoise = !isSettledActive,
-                maxEdge = previewMaxEdge
-            )
-            if (bitmap == null && viewModel.awaitPreparedPhotoReady(displayPhoto)) {
-                bitmap = viewModel.getPreviewBitmap(
-                    displayPhoto,
-                    showOrigin = showOrigin,
-                    ignoreDenoise = !isSettledActive,
-                    maxEdge = previewMaxEdge
-                )
-            }
-            colorSpace.value = bitmap?.colorSpace
-            isLoading = bitmap == null
-
-            if (displayPhoto.metadata?.manualHdrEffectEnabled == true && isSettledActive) {
-                hdrBitmap = viewModel.getDetailBitmap(displayPhoto, maxEdge = previewMaxEdge)
-                hdrBitmap?.let {
-                    colorSpace.value = it.colorSpace
+    LaunchedEffect(isActive, zoom, displayPhoto.id) {
+        if (!isActive) return@LaunchedEffect
+        snapshotFlow {
+            val transformation = zoom.contentTransformation
+            val vp = viewportSize
+            if (transformation.isSpecified && vp.width > 0 && vp.height > 0) {
+                val userZoom = transformation.scaleMetadata.userZoom
+                val bounds = zoom.detailImageBounds()
+                if (userZoom > 1.01f && bounds.width > 1f && bounds.height > 1f) {
+                    val fx = ((vp.width * 0.5f - bounds.left) / bounds.width).coerceIn(0f, 1f)
+                    val fy = ((vp.height * 0.5f - bounds.top) / bounds.height).coerceIn(0f, 1f)
+                    Triple(userZoom, fx, fy)
+                } else {
+                    null
                 }
             } else {
-                hdrBitmap = null
+                null
+            }
+        }.collect { snapshot ->
+            if (snapshot != null) {
+                viewModel.updateDetailZoomSnapshot(
+                    photoId = displayPhoto.id,
+                    userZoom = snapshot.first,
+                    focusNormalizedX = snapshot.second,
+                    focusNormalizedY = snapshot.third,
+                )
+            } else {
+                viewModel.clearDetailZoomSnapshot(displayPhoto.id)
             }
         }
+    }
 
-        LaunchedEffect(hdrBitmap, showOrigin, isActive) {
-            delay(300)
-            showHdr = hdrBitmap != null && !showOrigin && isActive
+    val previewRequest = remember(displayPhoto.id, displayPhoto.uri, metadata, showOrigin, refreshKey, isSettledActive) {
+        Any()
+    }
+    var displayedBitmap by remember(displayPhoto.id) { mutableStateOf<Bitmap?>(null) }
+    var loadedPreview by remember(previewRequest) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(previewRequest) {
+        suspend fun loadPreview(): Bitmap? = viewModel.getPreviewBitmap(
+            displayPhoto,
+            showOrigin = showOrigin,
+            ignoreDenoise = !isSettledActive,
+            maxEdge = previewMaxEdge,
+        )
+
+        val base = (loadPreview() ?: if (viewModel.awaitPreparedPhotoReady(displayPhoto)) loadPreview() else null)
+            ?: return@LaunchedEffect
+        if (displayedBitmap == null) displayedBitmap = base
+        val hdr = if (isSettledActive && !showOrigin && metadata?.manualHdrEffectEnabled == true) {
+            viewModel.getDetailBitmap(displayPhoto, maxEdge = previewMaxEdge)
+        } else {
+            null
         }
+        val displayed = hdr ?: base
+        displayedBitmap = displayed
+        loadedPreview = displayed
+    }
 
+    LaunchedEffect(isActive, displayedBitmap) {
+        if (isActive) colorSpace.value = displayedBitmap?.colorSpace
+    }
+
+    var tileSource by remember(previewRequest, allowHdrWindow) { mutableStateOf<GalleryDetailTiles?>(null) }
+    LaunchedEffect(previewRequest, loadedPreview, allowHdrWindow) {
+        val preview = loadedPreview ?: return@LaunchedEffect
+        if (!isSettledActive) return@LaunchedEffect
+
+        suspend fun displayTiles(allowRender: Boolean) {
+            val source = viewModel.getDetailTileSource(displayPhoto, showOrigin, allowRender) ?: return
+            source.displayInGallery(context, preview, allowHdrWindow) {
+                if (!showOrigin) snapshotFlow { !touchInProgress && !zoom.isAnimationRunning }.first { it }
+                tileSource = it
+            }
+        }
+        displayTiles(allowRender = false)
+        if (showOrigin) return@LaunchedEffect
+        val previewEdge = max(preview.width, preview.height)
+        snapshotFlow { zoom.relativeImageZoom() > 1.01f && zoom.detailImageBounds().size.maxDimension >= previewEdge * 0.9f }
+            .first { it }
+        displayTiles(allowRender = true)
+    }
+
+    Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        val bitmap = displayedBitmap
         if (bitmap != null) {
-            val imageModel = remember(displayPhoto.id, metadataHash, bitmap) {
-                ImageRequest.Builder(context)
-                    .data(bitmap)
-                    .crossfade(false) // 禁用交叉淡入淡出，避免滑动时同时渲染两张大图
-                    .build()
-            }
-
-            ZoomableAsyncImage(
-                model = imageModel,
-                contentDescription = displayPhoto.displayName,
-                contentScale = ContentScale.Fit,
-                state = zoomableState,
-                onDoubleClick = DoubleClickToZoomListener.cycle(maxZoomFactor = 3f),
-                modifier = Modifier.fillMaxSize().autoRotate(matchParentSize = true)
-            )
-        }
-
-        if (showHdr && hdrBitmap != null) {
-            val imageModel = remember(displayPhoto.id, metadataHash, hdrBitmap) {
-                ImageRequest.Builder(context)
-                    .data(hdrBitmap)
-                    .crossfade(false) // 禁用交叉淡入淡出，避免滑动时同时渲染两张大图
-                    .build()
-            }
-
-            ZoomableAsyncImage(
-                model = imageModel,
-                contentDescription = displayPhoto.displayName,
-                contentScale = ContentScale.Fit,
-                state = zoomableState,
-                modifier = Modifier.fillMaxSize().alpha(hdrAlpha).autoRotate(matchParentSize = true)
+            GalleryDetailImageViewport(
+                bitmap = bitmap,
+                tiles = tileSource,
+                zoom = zoom,
+                description = displayPhoto.displayName,
+                onDoubleClick = doubleTap,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onSizeChanged { viewportSize = it }
+                    .autoRotate(matchParentSize = true)
+                    .pointerInput(Unit) {
+                    try {
+                        awaitPointerEventScope {
+                            while (true) {
+                                touchInProgress = awaitPointerEvent(PointerEventPass.Initial).changes.any { it.pressed }
+                            }
+                        }
+                    } finally {
+                        touchInProgress = false
+                    }
+                },
             )
         }
 
@@ -2004,13 +2055,18 @@ private fun ZoomableImage(
             }
         }
 
-        if (isLoading) {
+        if (bitmap == null) {
             CircularProgressIndicator(
                 color = AccentColor,
                 modifier = Modifier.size(48.dp)
             )
         }
     }
+}
+
+private fun ZoomableState.relativeImageZoom(): Float {
+    val transformation = contentTransformation
+    return if (transformation.isSpecified) transformation.scaleMetadata.userZoom else 1f
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)

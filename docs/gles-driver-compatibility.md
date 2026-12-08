@@ -22,6 +22,7 @@
 | 前导零计数的零值保护 | 已确认，Adreno 660 | 不写 `x == 0u ? 32 : 31 - findMSB(x)`；`findMSB` 只接收 `x \| 1`，零值单独补位 |
 | 纹理/sampler 状态 | 跨驱动约束 | 每次 draw 显式绑定 program、framebuffer、texture unit 和所有 sampler |
 | sampler 未赋值落 unit 0 | 已确认，Adreno 840 | 首个 draw 前显式赋 unit；不能绑定真实纹理时用 1x1 占位，避免读到 unit 0 的外部纹理 |
+| 相机 YUV HardwareBuffer 采样 | Android 分配契约 | 仅直接采样声明了 `GPU_SAMPLED_IMAGE` 的缓冲；其他缓冲按 YUV 平面上传 |
 | 浮点纹理 sampler 精度 | 规范约束 | 线性 RGB 与浮点曲线/增益纹理显式声明 `highp` sampler；`highp float` 不覆盖 sampler |
 | 全分辨率坐标的整数转浮点 | 已在 Adreno 840 复现；规范精度约束 | 坐标及函数形参使用 `highp int`；`highp float` 不提升 `float(int)` 构造的操作数精度 |
 | `imageStore` 可见性 | 跨驱动约束 | barrier 必须覆盖下一位 consumer，而非只覆盖 producer |
@@ -63,6 +64,8 @@ PMA110 / Adreno 840 / GLES 3.2 V@0842.44 上，直方图的整数统计与 CPU �
 `GlesSpatialGlobalAlignment(cpuCompatibleMean = true)` 的兼容模式在无十票峰值时，
 以整数长除法生成 Float 有效位并执行 ties-to-even 舍入；此分支的票数与整数和都可被
 Float 精确表示。实机验证需同时比较均值纹理和最终候选输出，不能只比较直方图票数。
+
+用曝光比检查下界时，先比较原始短、长曝光增益。两者相等时直接返回 `1.0`，避免除法舍入使合法曝光比落到下界以下。
 
 ### LK 正则项与浮点表达式重排
 
@@ -211,7 +214,24 @@ draw：之后 sampler 已被赋到真实 unit，稳态帧干净，因此容易�
 - 颜色 program 变体多，首个 draw 常常正是“辅助 sampler 尚未赋值”的 pass；验证要按 program 变体
   检查首个 draw 的 GL error，只看稳态帧会漏掉。
 
+### 相机 YUV HardwareBuffer 采样需要 GPU 用途标记
+
+- 相机预览和 YUV/P010 多帧拍摄在创建 EGLImage 前检查每个缓冲的 `USAGE_GPU_SAMPLED_IMAGE`。
+  直接采样同时要求该用途标记、`GL_EXT_YUV_target` 和有效的 EGLImage 绑定。
+  [Android NDK HardwareBuffer 契约](https://developer.android.com/ndk/reference/group/a-hardware-buffer#ahardwarebuffer_allocate)
+- 非 `PRIVATE` 的 `ImageReader` 保持默认 CPU 读取用途。缓冲缺少 GPU 采样标记时，
+  由 `Image.planes` 按 stride 上传再在 GPU 上处理，使用同一颜色转换契约。
+  [Android ImageReader 用途约定](https://developer.android.com/reference/android/media/ImageReader#newInstance(int,%20int,%20int,%20int,%20long))
+- Adreno 840 的旧拍摄实测曾成功直接采样 `usage=0x20003`。该用法超出了缓冲声明的用途，
+  旧实测仅反映当时驱动的行为。[拍摄实测记录](yuv-stacker-performance.md#实测)
+
 ## SSBO 与 image format
+
+### Compute image uniform 数量
+
+ANGLE SwiftShader 的 GLES 3.1 context 仅提供 4 个 compute image uniform。VGN `PASS_1`
+使用 5 个时链接失败。将只读的 `RGBA16F` 中值纹理改由 `highp sampler2D` 进行整点 `texelFetch`，
+其余 4 张纹理保留 image 访问。图像写入到该 sampler 的交接仍需包含 `GL_TEXTURE_FETCH_BARRIER_BIT`。
 
 ### 线性浮点纹理的 sampler 精度
 
@@ -413,6 +433,15 @@ Render-target helper 必须记录前一次 attachment 数量。数量减少时�
 上述设备同尺寸 SSBO image 上传包含 GPU 完成约 3–4ms；对照覆盖完整 U12 灰阶及
 Q14/白平衡得到的浮点值，全部目标纹理值与原 PBO 路径一致。37×19 探针强制分段，
 覆盖尾段、上传后直接 sampler 消费和 framebuffer readback，未在 sampler 前插入 CPU wait。
+
+### 三维半精度纹理上传
+
+桌面 SwiftShader 4.0 上，`glTexSubImage3D` 用 `GL_FLOAT` 上传到 `R16F`，随后采样得到 0，
+期间 `glGetError` 返回 `GL_NO_ERROR`。同一纹理用预先打包的 `GL_HALF_FLOAT` 上传后，
+在 SwiftShader 和 ANGLE D3D11 的实际 draw 和回读中均得到正常值。
+
+- `R16F` 三维纹理从 CPU 上传紧密排列的 half 数据。每行含奇数个 texel 时，上传前设置
+  `GL_UNPACK_ALIGNMENT = 2`，上传后恢复 4。验证覆盖线性采样和 framebuffer 回读。
 
 ### GPU -> GPU 交接
 

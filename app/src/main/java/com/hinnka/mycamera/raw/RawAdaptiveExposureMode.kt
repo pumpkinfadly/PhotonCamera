@@ -3,51 +3,60 @@ package com.hinnka.mycamera.raw
 /**
  * The mutually exclusive capture/development modes for adaptive RAW exposure handling.
  *
- * [PHOTON_HDR] runs ML AE plus HDRNet and spatially matches the result to the complete viewfinder
- * only when the capture shutter does not exceed the preview limit. Longer exposures retain the
- * ML AE result without viewfinder matching. Other modes match through BaselineExposure.
- * [LEGACY_AUTO_EXPOSURE] also generates the historical Local Laplacian profile gain table. [OFF]
- * applies no HDR mapping and constrains its scalar viewfinder match with a RAW highlight guard.
+ * The adaptive modes share Fast Moments exposure metering.
+ * [QUALCOMM_ADRC] applies scene-linear TMC12 and multi-scale Guided Filter LTM.
+ * [HDR_NET] applies HDRNet bilateral tone mapping.
+ * [GOOGLE_LTM] is the default and applies synthetic-exposure fusion and shadow level matching.
+ * [OFF] disables adaptive exposure and local tone mapping.
  */
 enum class RawAdaptiveExposureMode(val persistedValue: String) {
-    OFF("OFF"),
-    PHOTON_HDR("PHOTON_HDR"),
-    LEGACY_AUTO_EXPOSURE("LEGACY_AUTO_EXPOSURE");
+    QUALCOMM_ADRC("QUALCOMM_ADRC"),
+    HDR_NET("HDRNet"),
+    GOOGLE_LTM("GOOGLE_LTM"),
+    OFF("OFF");
 
-    val usesPhotonHdr: Boolean
-        get() = this == PHOTON_HDR
+    val usesQualcommAdrc: Boolean
+        get() = this == QUALCOMM_ADRC
 
-    val usesLegacyAutoExposure: Boolean
-        get() = this == LEGACY_AUTO_EXPOSURE
+    val usesHdrNet: Boolean
+        get() = this == HDR_NET
+
+    val usesGoogleLtm: Boolean
+        get() = this == GOOGLE_LTM
+
+    val generatesProfileGainTableMap: Boolean
+        get() = this != OFF
 
     companion object {
+        val DEFAULT: RawAdaptiveExposureMode = GOOGLE_LTM
+
         fun resolve(
             usePhotonHdr: Boolean,
-            useLegacyAutoExposure: Boolean,
+            useQualcommAdrc: Boolean = false,
+            useGoogleLtm: Boolean = false,
         ): RawAdaptiveExposureMode {
-            // Photon HDR wins when reading historical states in which both independent switches
-            // were enabled. Every new write persists one mutually exclusive mode.
             return when {
-                usePhotonHdr -> PHOTON_HDR
-                useLegacyAutoExposure -> LEGACY_AUTO_EXPOSURE
+                useGoogleLtm -> GOOGLE_LTM
+                useQualcommAdrc -> QUALCOMM_ADRC
+                usePhotonHdr -> HDR_NET
                 else -> OFF
             }
         }
 
         fun fromPersistedValue(
             value: String?,
-            usePhotonHdr: Boolean,
-            useLegacyAutoExposure: Boolean,
-        ): RawAdaptiveExposureMode {
-            return entries.firstOrNull { it.persistedValue.equals(value, ignoreCase = true) }
-                ?: when {
-                    usePhotonHdr -> PHOTON_HDR
-                    value.equals("VIEWFINDER_MATCH", ignoreCase = true) -> LEGACY_AUTO_EXPOSURE
-                    value.equals("DYNAMIC_SCENE_ESTIMATION", ignoreCase = true) ->
-                        LEGACY_AUTO_EXPOSURE
-                    useLegacyAutoExposure -> LEGACY_AUTO_EXPOSURE
-                    else -> OFF
-                }
+            fallback: RawAdaptiveExposureMode = DEFAULT,
+        ): RawAdaptiveExposureMode = parsePersistedValue(value) ?: fallback
+
+        fun parsePersistedValue(value: String?): RawAdaptiveExposureMode? {
+            if (value == null) return null
+            return when {
+                value.equals(GOOGLE_LTM.persistedValue, ignoreCase = true) -> GOOGLE_LTM
+                value.equals(QUALCOMM_ADRC.persistedValue, ignoreCase = true) -> QUALCOMM_ADRC
+                value.equals(HDR_NET.persistedValue, ignoreCase = true) -> HDR_NET
+                value.equals(OFF.persistedValue, ignoreCase = true) -> OFF
+                else -> null
+            }
         }
     }
 }

@@ -17,6 +17,11 @@ internal object PreviewColorShader {
         val needsClassifiers = variant.includeLchMixer || variant.includeLutMask
         val needsLogInput = variant.includeVideoLog ||
             variant.includeExtendedLutCurves
+        val prepareSource = when {
+            variant.sceneLinearInput -> "sampled.rgb = linearToSrgb(clamp(sampled.rgb, 0.0, 1.0));"
+            variant.includeEnginePreview -> "sampled.rgb = sampleEnginePreview(sampled.rgb);"
+            else -> ""
+        }
         fun op(bit: Int, code: String) = if (variant.recipeOps and bit != 0) code else ""
         return """
             #version 300 es
@@ -32,7 +37,7 @@ internal object PreviewColorShader {
             out vec4 fragColor;
 
             uniform highp $sampler uCameraTexture;
-            uniform mediump sampler3D uLutTexture;
+            uniform highp sampler3D uLutTexture;
 
             uniform float uLutSize;
             uniform float uLutIntensity;
@@ -118,7 +123,7 @@ internal object PreviewColorShader {
             ${if (variant.includeEnginePreview) RawEnginePreviewGl.SAMPLING_GLSL else ""}
             vec4 samplePreviewSource(vec2 uv) {
                 vec4 sampled = texture(uCameraTexture, uv);
-                ${if (variant.includeEnginePreview) "sampled.rgb = sampleEnginePreview(sampled.rgb);" else ""}
+                $prepareSource
                 return sampled;
             }
 

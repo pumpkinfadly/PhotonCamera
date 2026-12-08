@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -24,7 +25,7 @@ import com.hinnka.mycamera.livephoto.LivePhotoRecorder
 import com.hinnka.mycamera.camera.FocusPointSource
 import com.hinnka.mycamera.camera.MeteringMode
 import com.hinnka.mycamera.lut.LutConfig
-import com.hinnka.mycamera.raw.RawEnginePreviewPlan
+import com.hinnka.mycamera.raw.RawEnginePreviewSettings
 import kotlinx.coroutines.flow.StateFlow
 import com.hinnka.mycamera.model.ColorRecipeParams
 import com.hinnka.mycamera.preview.EyeFocusPreviewFrame
@@ -50,9 +51,10 @@ fun CameraPreviewGL(
     sensorOrientation: Int,
     lensFacing: Int,
     calibrationOffset: Int,
+    frameOpticalInversionResolver: (Long) -> Boolean,
     baselineLut: LutConfig?,
     currentLut: LutConfig?,
-    enginePreviewPlan: StateFlow<RawEnginePreviewPlan?>,
+    enginePreviewSettings: StateFlow<RawEnginePreviewSettings?>,
     baselineColorRecipeParams: ColorRecipeParams,
     colorRecipeParams: ColorRecipeParams,
     focusPoint: Pair<Float, Float>?,
@@ -65,7 +67,9 @@ fun CameraPreviewGL(
     isFocusLocked: Boolean = false,
     isFocusing: Boolean,
     focusSuccess: Boolean?,
-    meteringMode: MeteringMode = MeteringMode.SYSTEM_DEFAULT,
+    previewMeteringPoint: Pair<Float, Float>?,
+    previewMeteringMode: MeteringMode,
+    previewMeteringUsesEye: Boolean,
     onSurfaceTextureReady: (SurfaceTexture) -> Unit,
     onSurfaceDestroyed: (SurfaceTexture?) -> Unit,
     onTap: (Float, Float, Int, Int) -> Unit,
@@ -81,6 +85,7 @@ fun CameraPreviewGL(
     onGLSurfaceViewReady: ((CameraGLSurfaceView) -> Unit)? = null,
     isAutoFocus: Boolean = true,
     focusPeakingEnabled: Boolean = true,
+    focusMagnifierTopInset: Dp? = null,
     stabilizationCoordinator: RealtimeStabilizationCoordinator? = null,
     previewYuvChannel: PreviewYuvFrameChannel? = null,
     sharedEisRgbFrames: SharedEisRgbFrameChannel? = null,
@@ -99,9 +104,9 @@ fun CameraPreviewGL(
     val currentOnLongPress by rememberUpdatedState(onLongPress)
 
     // AWB/CCM changes update only the engine pass, not the entire Compose/LUT layer.
-    LaunchedEffect(glSurfaceViewRef, enginePreviewPlan, resumeGeneration) {
+    LaunchedEffect(glSurfaceViewRef, enginePreviewSettings, resumeGeneration) {
         val view = glSurfaceViewRef ?: return@LaunchedEffect
-        enginePreviewPlan.collect { view.setEnginePreview(it) }
+        enginePreviewSettings.collect { view.setEnginePreview(it) }
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -149,6 +154,13 @@ fun CameraPreviewGL(
             displayHeight = displayWidth / targetRatio
         }
 
+        val density = LocalDensity.current
+        val focusMagnifierTopInsetPx = with(density) {
+            focusMagnifierTopInset?.let { inset ->
+                val previewTop = (containerHeight - displayHeight) / 2f
+                (inset.toPx() - previewTop).toInt().coerceAtLeast(0)
+            }
+        }
         var viewWidth by remember { mutableIntStateOf(0) }
         var viewHeight by remember { mutableIntStateOf(0) }
 
@@ -162,8 +174,8 @@ fun CameraPreviewGL(
 
         Box(
             modifier = Modifier
-                .width(with(LocalDensity.current) { displayWidth.toDp() })
-                .height(with(LocalDensity.current) { displayHeight.toDp() })
+                .width(with(density) { displayWidth.toDp() })
+                .height(with(density) { displayHeight.toDp() })
                 .clipToBounds()
                 .onSizeChanged { size ->
                     viewWidth = size.width
@@ -247,6 +259,7 @@ fun CameraPreviewGL(
                         glSurfaceView.setLensFacing(lensFacing)
                         glSurfaceView.setDeviceRotation(rotationDegrees.toInt())
                         glSurfaceView.setCalibrationOffset(calibrationOffset)
+                        glSurfaceView.setFrameOpticalInversionResolver(frameOpticalInversionResolver)
                         glSurfaceView.setCaptureAspectRatio(aspectRatio)
                         glSurfaceView.setStabilizationInputSize(
                             stabilizationInputSize.width,
@@ -258,7 +271,7 @@ fun CameraPreviewGL(
                         val previewStabilizationUseCase = when {
                             captureMode == CaptureMode.VIDEO &&
                                 videoPreviewStabilizationEnabled -> StabilizationUseCase.VIDEO
-                            captureMode == CaptureMode.PHOTO &&
+                            captureMode.isPhoto &&
                                 photoPreviewStabilizationEnabled -> StabilizationUseCase.PHOTO_PREVIEW
                             else -> null
                         }
@@ -309,35 +322,24 @@ fun CameraPreviewGL(
                                 }
                             }
                         }
-                        val colorRecipeEnabled = !colorRecipeParams.isDefault()
-                        val baselineColorRecipeEnabled = !baselineColorRecipeParams.isDefault()
                         // 更新 LUT 设置
-                        glSurfaceView.setEnginePreview(enginePreviewPlan.value)
-                        glSurfaceView.setBaselineLut(baselineLut)
-                        glSurfaceView.setBaselineLutEnabled(baselineLut != null)
-                        glSurfaceView.setLut(currentLut)
-                        glSurfaceView.setLutEnabled(currentLut != null)
-                        glSurfaceView.setBaselineColorRecipeEnabled(baselineColorRecipeEnabled)
-                        glSurfaceView.setColorRecipeEnabled(colorRecipeEnabled)
+                        glSurfaceView.setEnginePreview(enginePreviewSettings.value)
+                        glSurfaceView.setCameraPreviewLooks(
+                            baselineLut, baselineColorRecipeParams, currentLut, colorRecipeParams,
+                        )
 
-                        glSurfaceView.setBaselineParams(baselineColorRecipeParams)
-                        glSurfaceView.setParams(colorRecipeParams)
-
-                        glSurfaceView.setMeteringPoint((meteringPoint ?: focusPoint)?.takeIf {
-                            focusPointSource == FocusPointSource.MANUAL
-                        }?.let {
-                            android.graphics.PointF(
-                                it.first,
-                                it.second
-                            )
-                        })
-                        glSurfaceView.setMeteringMode(meteringMode)
+                        glSurfaceView.setPreviewMetering(
+                            previewMeteringPoint,
+                            previewMeteringMode,
+                            previewMeteringUsesEye,
+                        )
                         glSurfaceView.setLivePhotoRecorder(
-                            livePhotoRecorder.takeIf { captureMode == CaptureMode.PHOTO }
+                            livePhotoRecorder.takeIf { captureMode.isPhoto }
                         )
                         glSurfaceView.setVideoLogProfile(videoLogProfile)
                         glSurfaceView.setAutoFocus(isAutoFocus)
                         glSurfaceView.setFocusPeakingEnabled(focusPeakingEnabled)
+                        glSurfaceView.setFocusMagnifierTopInset(focusMagnifierTopInsetPx)
                         glSurfaceView.setEyeFocusBusy(isEyeFocusBusy)
                     },
                     modifier = Modifier.fillMaxSize()

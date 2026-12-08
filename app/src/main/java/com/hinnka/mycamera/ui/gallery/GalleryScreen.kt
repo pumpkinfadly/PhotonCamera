@@ -66,6 +66,7 @@ import androidx.recyclerview.widget.StaggeredGridLayoutManager
 import com.hinnka.mycamera.R
 import com.hinnka.mycamera.gallery.MediaData
 import com.hinnka.mycamera.gallery.GalleryManager
+import com.hinnka.mycamera.gallery.GalleryRawSource
 import com.hinnka.mycamera.gallery.ProcessingPhoto
 import com.hinnka.mycamera.ui.components.ProcessingPhotoShimmerView
 import coil.load
@@ -159,6 +160,10 @@ fun GalleryScreen(
         }
         val videoUris = uniqueUris.map { selection.pairedVideoUris[it] }
         viewModel.importPhotos(uniqueUris, videoUris) { importedIds ->
+            val failedCount = uniqueUris.size - importedIds.size
+            if (failedCount > 0) {
+                Toast.makeText(context, context.getString(R.string.import_failed, failedCount), Toast.LENGTH_SHORT).show()
+            }
             if (importedIds.size == 1) {
                 val newPhotoId = importedIds.first()
                 viewModel.setCurrentPhotoById(newPhotoId)
@@ -168,7 +173,7 @@ fun GalleryScreen(
         }
     }
 
-    val launcher = rememberLauncherForActivityResult(
+    val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = PickMultipleVisualMediaWithLivePhoto()
     ) { selection ->
         PLog.d(
@@ -177,6 +182,11 @@ fun GalleryScreen(
         )
         importSelectedMedia(selection)
     }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        importSelectedMedia(SelectedVisualMedia(uris))
+    }
+    var showImportSources by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -325,14 +335,34 @@ fun GalleryScreen(
                                     tint = if (isAestheticScoreVisible) AccentColor else Color.White
                                 )
                             }
-                            IconButton(onClick = {
-                                launcher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                            }) {
-                                Icon(
-                                    imageVector = AppIcons.AddPhotoAlternate,
-                                    contentDescription = stringResource(R.string.import_photo),
-                                    tint = Color.White
-                                )
+                            Box {
+                                IconButton(onClick = { showImportSources = true }) {
+                                    Icon(
+                                        imageVector = AppIcons.AddPhotoAlternate,
+                                        contentDescription = stringResource(R.string.import_photo),
+                                        tint = Color.White
+                                    )
+                                }
+                                DropdownMenu(expanded = showImportSources, onDismissRequest = { showImportSources = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.import_from_photo_library)) },
+                                        onClick = {
+                                            showImportSources = false
+                                            photoPickerLauncher.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                                            )
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.import_from_files)) },
+                                        onClick = {
+                                            showImportSources = false
+                                            filePickerLauncher.launch(
+                                                arrayOf("image/*", "video/*", "application/octet-stream")
+                                            )
+                                        }
+                                    )
+                                }
                             }
                         }
                     },
@@ -1137,6 +1167,7 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
     private var viewModel: GalleryViewModel? = null
     private var selectedPhotoIds: Set<String> = emptySet()
     private var processingPhotos: Map<String, ProcessingPhoto> = emptyMap()
+    private var thumbnailRefreshKeys: Map<String, Long> = emptyMap()
     private var isSelectionMode: Boolean = false
     private var isSelectionEnabled: Boolean = true
     private var aestheticScores: Map<String, Float>? = null
@@ -1169,6 +1200,7 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
         val oldLoadingMore = this.isLoadingMore
         val oldSelectedPhotoIds = this.selectedPhotoIds
         val oldProcessingPhotos = this.processingPhotos
+        val oldThumbnailRefreshKeys = this.thumbnailRefreshKeys
         val oldIsSelectionMode = this.isSelectionMode
         val oldIsSelectionEnabled = this.isSelectionEnabled
         val oldAestheticScores = this.aestheticScores
@@ -1180,6 +1212,9 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
         this.viewModel = viewModel
         this.selectedPhotoIds = selectedPhotoIds
         this.processingPhotos = processingPhotos
+        // The final thumbnail can replace the placeholder while the capture remains read-only.
+        val thumbnailRefreshKeys = viewModel.photoRefreshKeys.toMap()
+        this.thumbnailRefreshKeys = thumbnailRefreshKeys
         this.isSelectionMode = isSelectionMode
         this.isSelectionEnabled = isSelectionEnabled
         this.aestheticScores = aestheticScores
@@ -1229,6 +1264,8 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
                         val scoreKey = viewModel.aestheticScoreKey(newEntry.photo)
                         wasSelected == isSelected && oldEntry.photo == newEntry.photo &&
                             oldProcessingPhotos[id] == processingPhotos[id] &&
+                            (processingPhotos[id]?.isDisplayReady != true ||
+                                oldThumbnailRefreshKeys[id] == thumbnailRefreshKeys[id]) &&
                             (oldAestheticScores == null) == (aestheticScores == null) &&
                             oldAestheticScores?.get(scoreKey) == aestheticScores?.get(scoreKey)
                     }
@@ -1396,6 +1433,7 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
                 viewModel.invalidatePreviewCache(photo.id)
             }
             processingPhotoId = processingPhoto?.photo?.id
+            val previewPlaceholder = processingPhoto?.takeUnless { it.isDisplayReady }
             view.bindStatic(
                 photo = photo,
                 viewModel = viewModel,
@@ -1403,11 +1441,11 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
                 isSelectionMode = isSelectionMode && processingPhoto == null,
                 isLandscape = isLandscape,
                 rotationDegrees = rotationDegrees,
-                isProcessing = processingPhoto != null,
+                processingPhoto = processingPhoto,
                 onClick = onClick,
                 onLongClick = onLongClick
             )
-            view.bindProcessingPreview(processingPhoto)
+            view.bindProcessingPreview(previewPlaceholder)
             val isScored = aestheticScores != null && photo.isImage && processingPhoto == null
             view.bindAestheticScore(
                 if (isScored) aestheticScores?.get(viewModel.aestheticScoreKey(photo)) else null
@@ -1416,7 +1454,8 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
                 viewModel.requestAestheticScore(photo)
                 scoringRequest = photo to viewModel
             }
-            if (processingPhoto == null) {
+            if (previewPlaceholder == null) {
+                view.bindThumbnail(photo.id, processingPhoto?.thumbnail)
                 job = scope.launch {
                     val bitmap = viewModel.getGridThumbnailBitmap(photo)
                     view.bindThumbnail(photo.id, bitmap)
@@ -1504,7 +1543,7 @@ private class GalleryPhotoItemView(context: Context) : FrameLayout(context) {
         isSelectionMode: Boolean,
         isLandscape: Boolean,
         rotationDegrees: Float,
-        isProcessing: Boolean,
+        processingPhoto: ProcessingPhoto?,
         onClick: () -> Unit,
         onLongClick: () -> Unit
     ) {
@@ -1522,9 +1561,13 @@ private class GalleryPhotoItemView(context: Context) : FrameLayout(context) {
         videoDuration.text = photo.getFormattedDuration()
         motionIcon.visibility = if (photo.isMotionPhoto) VISIBLE else GONE
         burstIcon.visibility = if (photo.isBurstPhoto) VISIBLE else GONE
-        val isRawPhoto = !isProcessing && when (viewModel.selectedTab) {
-            GalleryTab.PHOTON -> viewModel.isRawInGallery(photo.id)
-            GalleryTab.SYSTEM -> photo.isSystemRawImage()
+        val isRawPhoto = if (processingPhoto != null) {
+            processingPhoto.isDisplayReady && processingPhoto.isRawSource
+        } else {
+            when (viewModel.selectedTab) {
+                GalleryTab.PHOTON -> viewModel.isRawInGallery(photo.id)
+                GalleryTab.SYSTEM -> photo.isSystemRawImage()
+            }
         }
         rawBadge.visibility = if (photo.isImage && isRawPhoto) VISIBLE else GONE
         rawBadge.text = context.getString(R.string.gallery_raw_badge)
@@ -1652,18 +1695,11 @@ private fun Bitmap.galleryBitmapAspectRatio(): Float {
 
 private fun MediaData.isSystemRawImage(): Boolean {
     if (!isImage) return false
-    if (mimeType?.let { type ->
-            type.contains("raw", ignoreCase = true) ||
-                    type.contains("dng", ignoreCase = true)
-        } == true
-    ) {
-        return true
-    }
-
+    if (GalleryRawSource.isImportable(displayName, mimeType)) return true
     return displayName.substringAfterLast('.', missingDelimiterValue = "")
         .lowercase()
         .let { extension ->
-            extension in setOf("dng", "arw", "cr2", "cr3", "nef", "nrw", "orf", "pef", "raf", "rw2", "srw")
+            extension in setOf("cr2", "nrw", "orf", "pef", "raf", "srw")
         }
 }
 

@@ -27,6 +27,9 @@
 #include "dng_lossless_jpeg.h"
 #include "dng_memory.h"
 #include "dng_memory_stream.h"
+#include "dng_tag_codes.h"
+#include "dng_tag_types.h"
+#include "dng_tag_values.h"
 #include "libraw/libraw.h"
 #include "math_utils.h"
 #include "fixed_raw_calibration.h"
@@ -582,6 +585,7 @@ struct DngRawTagInfo {
   float asShotWhiteXY[2] = {0.0f, 0.0f};
   bool hasShadowScale = false;
   float shadowScale = 1.0f;
+  bool dngOutputReferred = false;
   int maskedAreaCount = 0;
   int blackRepeatRows = 0;
   int blackRepeatCols = 0;
@@ -1990,7 +1994,11 @@ static bool computeLibRawCameraToXyzD50(const LibRaw &rawProcessor,
           rawProcessor.imgdata.color.cam_xyz[row][col];
     }
   }
-  if (!hasMatrixSignal(cameraToSrgb) || !hasMatrixSignal(xyzToCamera)) {
+  // LibRaw's Nikon sRAW decoder outputs white-balanced linear sRGB.
+  const bool nikonSraw =
+      (rawProcessor.imgdata.color.as_shot_wb_applied & LIBRAW_ASWB_NIKON_SRAW) != 0;
+  if (!hasMatrixSignal(cameraToSrgb) ||
+      (!nikonSraw && !hasMatrixSignal(xyzToCamera))) {
     return false;
   }
 
@@ -2002,7 +2010,9 @@ static bool computeLibRawCameraToXyzD50(const LibRaw &rawProcessor,
   const float blue = wb[2] > 0.0f && std::isfinite(wb[2]) ? wb[2] : 1.0f;
   const Matrix3x3 wbMatrix =
       diagonalMatrix3x3({red, (greenEven + greenOdd) * 0.5f, blue});
-  if (outWhiteXy) {
+  if (outWhiteXy && nikonSraw) {
+    *outWhiteXy = {0.3127f, 0.3290f};
+  } else if (outWhiteXy) {
     const float green = std::max((greenEven + greenOdd) * 0.5f, 1e-6f);
     const std::array<float, 3> cameraNeutral = {
         green / std::max(red, 1e-6f),
@@ -2808,6 +2818,9 @@ static void parseDngRawTagIfd(std::ifstream &file, bool littleEndian,
         info.hasShadowScale = true;
         info.shadowScale = static_cast<float>(value);
       }
+    } else if (depth == 0 && tag == tcColorimetricReference && type == ttShort &&
+               count == 1) {
+      info.dngOutputReferred = tiffReadU16(entry + 8, littleEndian) != crSceneReferred;
     } else if (tag == 0x014a &&
                tiffEntryData(file, entry, littleEndian, type, count, data)) {
       const uint32_t childCount =
@@ -2852,7 +2865,7 @@ static bool parseDngRawTagInfo(const char *path, DngRawTagInfo &info) {
   const uint32_t firstIfd = tiffReadU32(header + 4, littleEndian);
   parseDngRawTagIfd(file, littleEndian, firstIfd, info, 0);
   return info.hasActiveArea || info.hasDefaultCropOrigin || info.hasDefaultCropSize ||
-         info.hasAsShotWhiteXY || info.hasShadowScale || !info.blackLevel.empty() ||
+          info.hasAsShotWhiteXY || info.hasShadowScale || info.dngOutputReferred || !info.blackLevel.empty() ||
          !info.blackDeltaH.empty() || !info.blackDeltaV.empty();
 }
 
@@ -3089,7 +3102,7 @@ static void exif_callback(void *datap, int tag, int type, int len,
 }
 
 /**
- * 使用 LibRaw 处理 DNG 文件
+ * 使用 LibRaw 读取 RAW 文件
  */
 JNIEXPORT jobject JNICALL
 Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
@@ -3122,7 +3135,6 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
     env->ReleaseStringUTFChars(filePath, path);
     return nullptr;
   }
-
   ret = RawProcessor.unpack();
   if (ret != LIBRAW_SUCCESS) {
     LOGE("processDngNative: Failed to unpack %s, ret=%d", path, ret);
@@ -3401,6 +3413,8 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
 
   float selectedWb[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   float cameraWb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const bool nikonSraw = useLinearRawRgb &&
+      (RawProcessor.imgdata.color.as_shot_wb_applied & LIBRAW_ASWB_NIKON_SRAW) != 0;
   bool hasCameraWb = true;
   for (int i = 0; i < 4; i++) {
     const float val = RawProcessor.imgdata.color.cam_mul[i];
@@ -3417,7 +3431,10 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
     selectedWb[3] = selectedWb[1];
   }
   const char *selectedWbSource = hasCameraWb ? "cam_mul" : "unity";
-  if (!hasCameraWb &&
+  if (nikonSraw) {
+    std::fill_n(selectedWb, 4, 1.0f);
+    selectedWbSource = "already applied";
+  } else if (!hasCameraWb &&
       computeWbFromDngAsShotWhiteXY(RawProcessor, dngRawTagInfo,
                                     colorCalibrationMode, selectedWb)) {
     selectedWbSource = "AsShotWhiteXY";
@@ -3503,9 +3520,20 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
       }
     }
   } else {
+    const int rowPixels = rawPitch > 0 ? rawPitch / sizeof(unsigned short) : rawWidth;
+    if (width <= 0 || height <= 0 || left + width > rowPixels ||
+        top + height > RawProcessor.imgdata.sizes.raw_height) {
+      LOGE("processDngNative: invalid Bayer geometry: active=%dx%d margin=%d,%d pitch=%d rawHeight=%d",
+           width, height, left, top, rawPitch, RawProcessor.imgdata.sizes.raw_height);
+      free(outData);
+      env->ReleaseStringUTFChars(filePath, path);
+      return nullptr;
+    }
     unsigned short *src = RawProcessor.imgdata.rawdata.raw_image;
     for (int y = 0; y < height; y++) {
-      memcpy(dst + y * width, src + (y + top) * rawWidth + left, width * 2);
+      memcpy(dst + static_cast<size_t>(y) * width,
+             src + static_cast<size_t>(y + top) * rowPixels + left,
+             static_cast<size_t>(width) * sizeof(unsigned short));
     }
   }
   jobject rawDataBuffer = env->NewDirectByteBuffer(outData, outputSize);
@@ -3514,7 +3542,7 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
   jclass dngDataClass = env->FindClass("com/hinnka/mycamera/raw/DngRawData");
   jmethodID constructor =
       env->GetMethodID(dngDataClass, "<init>",
-                       "(Ljava/nio/ByteBuffer;IIIIF[F[F[F[F[F[FLjava/lang/String;Ljava/lang/String;IIFF[FII[FFIJF[I[I[F[F[ILandroid/graphics/Bitmap;Lcom/hinnka/mycamera/raw/RawCameraCalibration;Z)V");
+                       "(Ljava/nio/ByteBuffer;IIIIF[F[F[F[F[F[FLjava/lang/String;Ljava/lang/String;IIFF[FII[FFIJF[I[I[F[F[ILandroid/graphics/Bitmap;Lcom/hinnka/mycamera/raw/RawCameraCalibration;ZZ)V");
 
   jfloatArray blackLevelArray = env->NewFloatArray(4);
   for (int i = 0; i < 4; i++) {
@@ -3524,9 +3552,11 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
 
   jfloatArray preMulArray = env->NewFloatArray(4);
   float preMul[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-  for (int i = 0; i < 4; i++) {
-    const float val = RawProcessor.imgdata.color.pre_mul[i];
-    preMul[i] = val > 0.0f ? val : 1.0f;
+  if (!nikonSraw) {
+    for (int i = 0; i < 4; i++) {
+      const float val = RawProcessor.imgdata.color.pre_mul[i];
+      preMul[i] = val > 0.0f ? val : 1.0f;
+    }
   }
   env->SetFloatArrayRegion(preMulArray, 0, 4, preMul);
 
@@ -3833,7 +3863,9 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
   jfloat whiteLevel = dngStage2Applied
                           ? 65535.0f
                           : (jfloat)RawProcessor.imgdata.color.dng_levels.dng_whitelevel[0];
-  if (whiteLevel <= 0 && useLinearRawRgb)
+  if (nikonSraw)
+    whiteLevel = static_cast<jfloat>(RawProcessor.imgdata.color.maximum);
+  else if (whiteLevel <= 0 && useLinearRawRgb)
     whiteLevel = 65535.0f;
   else if (whiteLevel <= 0)
     whiteLevel = (jfloat)RawProcessor.imgdata.color.maximum;
@@ -3871,8 +3903,29 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
   // LOGI("aa: %d, %d, %d, %d", aa[0], aa[1], aa[2], aa[3]);
 
   int defaultCrop[4] = {0, 0, 0, 0};
-  const bool hasDefaultCrop = computeValidDngDefaultCrop(
+  bool hasDefaultCrop = computeValidDngDefaultCrop(
       dngRawTagInfo, left, top, width, height, defaultCrop);
+  if (!hasDefaultCrop && !isDngInput &&
+      RawProcessor.imgdata.idata.maker_index == LIBRAW_CAMERAMAKER_Nikon) {
+    const auto &crops = RawProcessor.imgdata.sizes.raw_inset_crops;
+    // The second inset, when present, includes the camera's selected aspect ratio.
+    for (int index : {1, 0}) {
+      const auto &crop = crops[index];
+      const int cropLeft = crop.cleft - left;
+      const int cropTop = crop.ctop - top;
+      const int cropRight = cropLeft + crop.cwidth;
+      const int cropBottom = cropTop + crop.cheight;
+      if (crop.cwidth > 0 && crop.cheight > 0 && cropLeft >= 0 && cropTop >= 0 &&
+          cropRight <= width && cropBottom <= height) {
+        defaultCrop[0] = cropLeft;
+        defaultCrop[1] = cropTop;
+        defaultCrop[2] = cropRight;
+        defaultCrop[3] = cropBottom;
+        hasDefaultCrop = true;
+        break;
+      }
+    }
+  }
   LOGI("RAW_CROP_TRACE stage=NATIVE_DNG_READ activeTag=%d active=%d,%d,%d,%d "
        "originTag=%d origin=%f,%f sizeTag=%d size=%f,%f "
        "valid=%d localCrop=%d,%d,%d,%d buffer=%d,%d,%d,%d",
@@ -3927,7 +3980,8 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
       shutterSpeedLong, aperture, activeArray, defaultCropArray, noiseProfileArray,
       warpRectilinearArray, warpRectilinearFlagsArray,
       embeddedPreviewBitmap, rawCameraCalibration,
-      static_cast<jboolean>(dngRawTagInfo.hasAsShotWhiteXY));
+      static_cast<jboolean>(dngRawTagInfo.hasAsShotWhiteXY),
+      static_cast<jboolean>(isDngInput && dngRawTagInfo.dngOutputReferred));
 
   // 释放资源
   env->ReleaseStringUTFChars(filePath, path);
@@ -4218,6 +4272,8 @@ Java_com_hinnka_mycamera_utils_SuperResolutionDngWriter_encodeLosslessJpegNative
   }
 
   try {
+    using Clock = std::chrono::steady_clock;
+    const auto encodeStart = Clock::now();
     dng_memory_stream stream(gDefaultDNGMemoryAllocator);
     DoEncodeLosslessJPEG(reinterpret_cast<const uint16 *>(rawPtr),
                          static_cast<uint32>(height),
@@ -4227,6 +4283,7 @@ Java_com_hinnka_mycamera_utils_SuperResolutionDngWriter_encodeLosslessJpegNative
                          static_cast<int32>(rowStep),
                          static_cast<int32>(colStep),
                          stream);
+    const auto flattenStart = Clock::now();
     AutoPtr<dng_memory_block> block(
         stream.AsMemoryBlock(gDefaultDNGMemoryAllocator));
     if (!block.Get() || block->LogicalSize() == 0) {
@@ -4238,6 +4295,7 @@ Java_com_hinnka_mycamera_utils_SuperResolutionDngWriter_encodeLosslessJpegNative
            block->LogicalSize());
       return nullptr;
     }
+    const auto jniCopyStart = Clock::now();
     auto size = static_cast<jsize>(block->LogicalSize());
     jbyteArray result = env->NewByteArray(size);
     if (!result) {
@@ -4247,6 +4305,13 @@ Java_com_hinnka_mycamera_utils_SuperResolutionDngWriter_encodeLosslessJpegNative
     env->SetByteArrayRegion(
         result, 0, size,
         reinterpret_cast<const jbyte *>(block->Buffer()));
+    const auto jniCopyEnd = Clock::now();
+    LOGI("DNG lossless JPEG timing size=%dx%d channels=%d bytes=%d "
+         "encodeMs=%.2f flattenMs=%.2f jniCopyMs=%.2f",
+         width, height, samplesPerPixel, size,
+         std::chrono::duration<double, std::milli>(flattenStart - encodeStart).count(),
+         std::chrono::duration<double, std::milli>(jniCopyStart - flattenStart).count(),
+         std::chrono::duration<double, std::milli>(jniCopyEnd - jniCopyStart).count());
     return result;
   } catch (const std::exception &e) {
     LOGE("encodeLosslessJpegNative: exception: %s", e.what());

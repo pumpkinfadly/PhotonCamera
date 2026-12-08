@@ -24,17 +24,18 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Range
-import android.util.Rational
 import android.util.Size
 import android.view.Surface
 import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
-import com.hinnka.mycamera.raw.ColorSpace as RawColorSpace
-import com.hinnka.mycamera.raw.DngSdkColorSpec
+import com.hinnka.mycamera.data.RawTuningConfiguration
+import com.hinnka.mycamera.data.RawTuningOverride
 import com.hinnka.mycamera.raw.RawEnginePreviewSource
 import com.hinnka.mycamera.raw.RawCameraCalibration
+import com.hinnka.mycamera.raw.RawCfaCorrection
 import com.hinnka.mycamera.raw.RawColorCalibrationMode
 import com.hinnka.mycamera.raw.RawColorCalibrationPolicy
+import com.hinnka.mycamera.raw.RawMetadata
 import com.hinnka.mycamera.utils.PLog
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -60,6 +61,7 @@ import com.hinnka.mycamera.video.VIDEO_AUDIO_INPUT_AUTO
 import com.hinnka.mycamera.video.VideoBitratePreset
 import com.hinnka.mycamera.video.VideoCapabilitiesResolver
 import com.hinnka.mycamera.video.VideoFpsPreset
+import com.hinnka.mycamera.video.VideoFrameSnapshot
 import com.hinnka.mycamera.video.VideoEncoderColorRequest
 import com.hinnka.mycamera.video.VideoLogProfile
 import com.hinnka.mycamera.video.VideoLogLutMode
@@ -69,6 +71,8 @@ import com.hinnka.mycamera.video.VideoResolutionPreset
 import com.hinnka.mycamera.video.VideoRecordingState
 import com.hinnka.mycamera.video.VideoStabilizationMode
 import com.hinnka.mycamera.video.resolveSurfaceTextureVideoOrientationDegrees
+import java.util.ArrayDeque
+import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
@@ -106,8 +110,11 @@ class Camera2Controller(private val context: Context) {
         const val ERROR_CAMERA_SESSION_CONFIG_FAILED = 1003
 
         private const val CAPTURE_READER_MAX_IMAGES = 50
+        private const val ULTRA_HIGH_RESOLUTION_PREVIEW_MAX_IMAGES = 6
         private const val CAPTURE_IMAGE_DELIVERY_TIMEOUT_MS = 10_000L
         private const val BURST_CAPTURE_BATCH_SIZE = 8
+        private const val REAR_PORTRAIT_FOCAL_LENGTH_MM = 50f
+        private const val FRONT_PORTRAIT_FOCAL_LENGTH_MM = 25f
 
         // onCaptureCompleted 遥测字段节流：连续值最多约 10Hz 发布。
         private const val TELEMETRY_UPDATE_INTERVAL_MS = 100L
@@ -117,6 +124,7 @@ class Camera2Controller(private val context: Context) {
         private const val PRECAPTURE_MAX_WAIT_FRAMES = 60L
         private const val MULTI_FRAME_TORCH_WARMUP_TIMEOUT_MS = 2_000L
         private const val EIS_PLUS_INPUT_WATCHDOG_MS = 2_000L
+        private const val OPTICAL_FRAME_HISTORY = 128
         private const val OPPO_SUPER_STABILIZATION_REAR_SESSION_MODE = 0x8028
         private const val OPPO_SUPER_STABILIZATION_FRONT_SESSION_MODE = 0x802B
 
@@ -126,6 +134,7 @@ class Camera2Controller(private val context: Context) {
         private const val FOCUS_LOCK_SETTLE_FRAMES = 5        // 对焦锁定后等待镜头稳定的帧数
         private const val SCENE_CHANGE_CONFIRM_FRAMES = 3     // 连续 N 帧检测到变化才确认
         private const val EYE_TARGET_RECENT_MS = 1_500L
+        private const val EYE_METERING_MOVE_THRESHOLD = 0.035f
         private const val AF_REGION_WIDTH_FRACTION = 0.10f
         private const val AF_REGION_HEIGHT_FRACTION = 0.10f
         private const val SPOT_AE_REGION_FRACTION = 0.06f
@@ -135,8 +144,17 @@ class Camera2Controller(private val context: Context) {
         private const val DEFAULT_HYPERFOCAL_APERTURE = 1.8f
         private const val HYPERFOCAL_COC_DIAGONAL_DIVISOR = 1500.0
         private const val NO_IMAGE_READER_FORMAT = -1
-        private const val AWB_TEMPERATURE_MIN = 2000
-        private const val AWB_TEMPERATURE_MAX = 8000
+        private const val RAW_PREVIEW_RESULT_HISTORY = 32
+        private const val RAW_PREVIEW_FAILURE_HISTORY = 128
+        private const val MAX_PENDING_RAW_PREVIEW_IMAGES = 2
+        private const val RAW_ZSL_FALLBACK_FRAME_DURATION_NS = 1_000_000_000L / 30
+        private const val RAW_ZSL_MAX_HISTORY_NS = 1_000_000_000L
+        private const val RAW_PREVIEW_FIRST_IMAGE_TIMEOUT_MS = 3_000L
+        private const val RAW_PREVIEW_FIRST_RENDER_TIMEOUT_MS = 15_000L
+        private const val RAW_PREVIEW_STALL_TIMEOUT_MS = 3_000L
+        private const val RAW_PREVIEW_WATCHDOG_INTERVAL_MS = 500L
+        private const val RAW_PREVIEW_FALLBACK_RETRY_MS = 250L
+        private const val RAW_CAPTURE_OUTPUT_RETRY_MS = 250L
         private val FORCED_VENDOR_SESSION_PARAMETER_KEYS = setOf(
             VendorCaptureKey.VIVO_FORCE_SENSOR_MODE
         )
@@ -170,26 +188,9 @@ class Camera2Controller(private val context: Context) {
         val focusDistanceDiopters: Float
     )
 
-    private data class WhiteBalanceResultSnapshot(
-        val awbMode: Int,
-        val colorTemperature: Int?,
-        val colorTint: Int?,
-        val gains: RggbChannelVector?,
-        val transform: ColorSpaceTransform?
-    )
-
-    private data class ManualWhiteBalanceAnchor(
-        val controlPath: WhiteBalanceControlPath,
-        val baseTemperature: Int,
-        val colorTint: Int?,
-        val gains: RggbChannelVector?,
-        val transform: ColorSpaceTransform?
-    )
-
-    private data class NormalizedRgb(
-        val red: Float,
-        val green: Float,
-        val blue: Float
+    private data class AutoWhiteBalanceReference(
+        val kelvin: Int,
+        val correction: ManualWhiteBalanceMatrix,
     )
 
     private data class InitialSessionParametersResult(
@@ -228,12 +229,6 @@ class Camera2Controller(private val context: Context) {
         val isAePrecaptureTrigger: Boolean = false,
     )
 
-    private enum class WhiteBalanceControlPath {
-        CCT,
-        MATRIX,
-        UNAVAILABLE
-    }
-
     private val cameraManager: CameraManager by lazy {
         context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     }
@@ -263,7 +258,7 @@ class Camera2Controller(private val context: Context) {
     private var multiFrameTorchWarmupTriggerResultSeen = false
     private var isMultiFrameTorchCaptureActive = false
     private var isContinuousBurstTorchActive = false
-    private var livePhotoVideoStartTimestampUs: Long? = null
+    private var previewModifiedForCapture = false
     @Volatile
     private var isCaptureFocusFrozen = false
     // ---------------------
@@ -275,6 +270,18 @@ class Camera2Controller(private val context: Context) {
     private var releaseCloseLatch: java.util.concurrent.CountDownLatch? = null
     private var captureSession: CameraCaptureSession? = null
     private var previewRequestBuilder: CaptureRequest.Builder? = null
+    private var previewRawMeteringRequest: RawMeteringRequest? = null
+
+    private data class PreviewEyeMeteringRequest(
+        val builder: CaptureRequest.Builder,
+        val scalerCrop: Rect?,
+        val zoomRatio: Float?,
+        val viewPoint: Pair<Float, Float>,
+        val viewAspectRatio: Float,
+        val mapping: PreviewMeteringMapping,
+    )
+
+    private var previewEyeMeteringRequest: PreviewEyeMeteringRequest? = null
     private var previewSessionGeneration: Long = 0L
     // Camera-thread state: only this configured input and its request epoch may feed EIS.
     private var activeStabilizationInput: StabilizationImageReader? = null
@@ -289,14 +296,315 @@ class Camera2Controller(private val context: Context) {
 
     private var previewSurface: Surface? = null
     private var previewSurfaceTexture: SurfaceTexture? = null
-    /** Shared photo/video YUV input; [previewSurface] is this reader's surface. */
+    /** YUV input for standard photo and video sessions that require it. */
     private var previewYuvReader: StabilizationImageReader? = null
     private var videoPreviewSurfaceSize: Size? = null
     val previewYuvChannel = PreviewYuvFrameChannel()
     private var imageReader: ImageReader? = null
+    val previewRawChannel = PreviewRawFrameChannel()
+    private var rawPreviewReader: ImageReader? = null
+    private var rawPreviewLensId: String? = null
+    @Volatile
+    private var rawPreviewLevelOverrides: Map<String, RawPreviewLevelOverrides> = emptyMap()
+    @Volatile
+    private var requestedRawPreviewStream = RawPreviewStream.deviceDefault
+    private var sessionRawPreviewStream = requestedRawPreviewStream
+    private val applyRawPreviewStream = Runnable { reconfigureRawPreviewStreamIfNeeded() }
+    @Volatile
+    private var rawPreviewLensShadingCorrectionEnabled = true
+    private var ultraHighResolutionPreviewReader: ImageReader? = null
+    private var ultraHighResolutionCompanionReader: ImageReader? = null
+    private data class UltraHighResolutionAttempt(
+        val cameraId: String,
+        val profile: UltraHighResolutionProfile,
+        val variant: UltraHighResolutionVariant,
+    )
+    private var ultraHighResolutionAttempt: UltraHighResolutionAttempt? = null
+    private val failedUltraHighResolutionVariants = mutableMapOf<String, MutableSet<UltraHighResolutionVariant>>()
+    private val acquiredUltraHighResolutionStills = AtomicInteger()
+    private var rawPreviewBlackBorderCrop: RawBlackBorderCrop? = null
 
-    // 降噪等级 (0=Off, 1=Fast, 2=High Quality, 3=ZSL, 4=Minimal)
-    private var nrLevel = NoiseReductionLevel.DEFAULT
+    // These maps and both callbacks run on the camera handler. A shared RAW
+    // reader can receive either a viewfinder frame or a shutter frame.
+    private data class RawPreviewResult(
+        val result: CaptureResult,
+        val totalResult: TotalCaptureResult,
+        val characteristics: CameraCharacteristics,
+        val cameraId: String,
+        val cfaPatternOverride: Int?,
+        val levelOverrides: RawPreviewLevelOverrides?,
+        val timestamps: List<Long>,
+        val exposureCompensationEv: Float,
+    )
+
+    private enum class RawPreviewFailure {
+        RESULT,
+        BUFFER,
+    }
+
+    private val rawPreviewStartedTimestamps = LinkedHashMap<Long, Long>()
+    private val pendingRawPreviewResults = LinkedHashMap<Long, RawPreviewResult>()
+    private val pendingRawPreviewImages = TreeMap<Long, SafeImage>()
+    private val pendingRawPreviewFailures = LinkedHashMap<Long, RawPreviewFailure>()
+    private var lastPublishedRawPreviewTimestampNs = 0L
+    private var lastPublishedRawPreviewFrameNumber = -1L
+    private var lastPublishedRawPreviewAtMs = -1L
+    private var rawPreviewWatchdog: Runnable? = null
+    private var pendingRawPreviewFallback: Runnable? = null
+    private val rawZslCache = RawZslFrameCache()
+    private var rawZslRepeatingRequest: CaptureRequest? = null
+    private var rawZslCameraId: String? = null
+    private var rawZslExpiryScheduled = false
+    private val rawZslExpiry = Runnable {
+        rawZslExpiryScheduled = false
+        rawZslCache.expire(SystemClock.elapsedRealtimeNanos())
+        scheduleRawZslExpiry()
+    }
+
+    private fun noteRawPreviewStarted(frameNumber: Long, timestamp: Long) {
+        rawPreviewStartedTimestamps[frameNumber] = timestamp
+        while (rawPreviewStartedTimestamps.size > RAW_PREVIEW_RESULT_HISTORY) {
+            rawPreviewStartedTimestamps.remove(rawPreviewStartedTimestamps.keys.first())
+        }
+        pendingImages.remove(timestamp)?.let(::bufferRawPreviewImage)
+    }
+
+    private fun matchRawPreviewResult(result: TotalCaptureResult) {
+        val startedTimestamp = rawPreviewStartedTimestamps.remove(result.frameNumber)
+        val activePhysicalId = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+        val physicalId = activeOutputPhysicalCameraId ?: activePhysicalId
+        val physicalResult = physicalId?.let { result.physicalCameraResults[it] }
+        val frameResult = physicalResult ?: result
+
+        val timestamps = listOfNotNull(
+            frameResult.get(CaptureResult.SENSOR_TIMESTAMP),
+            result.get(CaptureResult.SENSOR_TIMESTAMP),
+            startedTimestamp,
+        ).filter { it > 0L }.distinct()
+        if (timestamps.isEmpty()) return
+        val cameraId = physicalId ?: getActiveOpenCameraId()
+        if (result.request === rawZslRepeatingRequest && rawZslCameraId != cameraId) {
+            clearRawZslFrames()
+            rawZslCameraId = cameraId
+        }
+        val characteristics = physicalId?.let { getCameraCharacteristicsOrNull(it, "RAW preview") }
+            ?: getActiveOpenCameraCharacteristics() ?: return
+        val state = _state.value
+        if (!supportsRawPreviewCfa(characteristics, state)) {
+            for (timestamp in timestamps) {
+                pendingRawPreviewImages.remove(timestamp)?.close()
+                pendingImages.remove(timestamp)?.close()
+            }
+            fallbackFromRawPreview("unsupported CFA on camera $cameraId") {
+                !supportsRawPreviewCfa(characteristics, _state.value)
+            }
+            return
+        }
+        val aeMode = frameResult.get(CaptureResult.CONTROL_AE_MODE) ?: result.request.get(CaptureRequest.CONTROL_AE_MODE)
+        val compensationSteps = if (aeMode != null && aeMode != CaptureRequest.CONTROL_AE_MODE_OFF) {
+            result.request.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION)
+                ?: result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION) ?: 0
+        } else null
+        val frame = RawPreviewResult(
+            result = frameResult,
+            totalResult = result,
+            characteristics = characteristics,
+            cameraId = cameraId,
+            cfaPatternOverride = rawPreviewCfaOverride(state),
+            levelOverrides = rawPreviewLensId?.let { rawPreviewLevelOverrides[it] },
+            timestamps = timestamps,
+            exposureCompensationEv = (compensationSteps ?: 0) * state.getExposureCompensationStep(),
+        )
+        for (candidate in timestamps) {
+            val image = pendingRawPreviewImages.remove(candidate) ?: pendingImages.remove(candidate) ?: continue
+            publishRawPreviewImage(image, frame)
+            return
+        }
+        for (candidate in timestamps) pendingRawPreviewResults[candidate] = frame
+        while (pendingRawPreviewResults.size > RAW_PREVIEW_RESULT_HISTORY) {
+            pendingRawPreviewResults.remove(pendingRawPreviewResults.keys.first())
+        }
+    }
+
+    private fun processSharedRawImage(reader: ImageReader, image: SafeImage) {
+        val timestamp = image.timestamp
+        if (timestamp in photoCaptureByTimestamp || timestamp in discardedCaptureTimestamps) {
+            processOrBufferImageForCaptureResult(image)
+            return
+        }
+        val hasStillCapture = photoCaptures.values.any { it.reader === reader && it.submitted && !it.delivered }
+        if (reader !== rawPreviewReader || captureSession == null) {
+            if (hasStillCapture) processOrBufferImageForCaptureResult(image) else image.close()
+            return
+        }
+        val frame = pendingRawPreviewResults[timestamp]
+        if (frame != null) {
+            for (candidate in frame.timestamps) pendingRawPreviewResults.remove(candidate, frame)
+            publishRawPreviewImage(image, frame)
+        } else if (timestamp in rawPreviewStartedTimestamps.values || !hasStillCapture) {
+            bufferRawPreviewImage(image)
+        } else {
+            // Keep unclassified buffers on the still path while a shutter sequence
+            // is outstanding. Its started/completed callback reserves the timestamp.
+            processOrBufferImageForCaptureResult(image)
+        }
+    }
+
+    private fun bufferRawPreviewImage(image: SafeImage) {
+        val timestamp = image.timestamp
+        if (timestamp <= lastPublishedRawPreviewTimestampNs || !canRetainRawPreviewImage()) {
+            image.close()
+            return
+        }
+        pendingRawPreviewImages.put(timestamp, image)?.close()
+        while (pendingRawPreviewImages.size > MAX_PENDING_RAW_PREVIEW_IMAGES) {
+            pendingRawPreviewImages.pollFirstEntry()?.value?.close()
+        }
+    }
+
+    private fun canRetainRawPreviewImage(): Boolean =
+        openImagesCount.get() + reservedImageCount() <= imageReaderMaxImages
+
+    private fun publishRawPreviewImage(image: SafeImage, frame: RawPreviewResult) {
+        val timestamp = image.timestamp
+        if (timestamp <= lastPublishedRawPreviewTimestampNs || !canRetainRawPreviewImage()) {
+            image.close()
+            return
+        }
+        try {
+            image.validateBufferLayout()
+        } catch (error: IllegalStateException) {
+            image.close()
+            fallbackFromRawPreview("invalid RAW buffer: ${error.message}")
+            return
+        }
+        lastPublishedRawPreviewTimestampNs = timestamp
+        lastPublishedRawPreviewFrameNumber = frame.totalResult.frameNumber
+        lastPublishedRawPreviewAtMs = SystemClock.uptimeMillis()
+        val olderImages = pendingRawPreviewImages.headMap(timestamp, true).values.iterator()
+        while (olderImages.hasNext()) {
+            val staleImage = olderImages.next()
+            olderImages.remove()
+            staleImage.close()
+        }
+        cacheRawZslFrame(image, frame)
+        previewRawChannel.publish(
+            PreviewRawFrame(
+                image = image,
+                result = frame.result,
+                characteristics = frame.characteristics,
+                timestampNs = timestamp,
+                sessionGeneration = previewSessionGeneration,
+                cameraId = frame.cameraId,
+                cfaPatternOverride = frame.cfaPatternOverride,
+                levelOverrides = frame.levelOverrides,
+                rawBlackBorderCrop = rawPreviewBlackBorderCrop,
+                exposureCompensationEv = frame.exposureCompensationEv,
+                lensShadingCorrectionEnabled = rawPreviewLensShadingCorrectionEnabled,
+            )
+        )
+    }
+
+    private fun cacheRawZslFrame(image: SafeImage, frame: RawPreviewResult) {
+        val state = _state.value
+        if (frame.totalResult.request !== rawZslRepeatingRequest || frame.cameraId != rawZslCameraId ||
+            !canUseRawZsl(state) || state.isCapturing ||
+            openImagesCount.get() + reservedImageCount() + MAX_PENDING_RAW_PREVIEW_IMAGES >= imageReaderMaxImages
+        ) return
+        val bufferBytes = image.rawBufferByteCount() ?: return
+        val timestampSource = frame.characteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
+            ?: CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN
+        val requestedFrames = state.activeMultiFrameCount
+        val frameDurationNs = frame.result.get(CaptureResult.SENSOR_FRAME_DURATION)
+            ?.takeIf { it > 0L } ?: RAW_ZSL_FALLBACK_FRAME_DURATION_NS
+        val historyNs = (rawZslCache.maxAgeNs +
+            (requestedFrames - 1) * frameDurationNs.coerceAtMost(RAW_ZSL_MAX_HISTORY_NS))
+            .coerceAtMost(RAW_ZSL_MAX_HISTORY_NS)
+        rawZslCache.offer(
+            RawZslFrameCache.Frame(
+                image = image.retain(),
+                result = frame.totalResult,
+                sourceResult = frame.result,
+                arrivedElapsedNs = SystemClock.elapsedRealtimeNanos(),
+                cameraId = frame.cameraId,
+                sensorTimestampSource = timestampSource,
+                bufferBytes = bufferBytes,
+            ),
+            frameLimit = requestedFrames,
+            retentionAgeNs = historyNs,
+        )
+        scheduleRawZslExpiry()
+    }
+
+    private fun scheduleRawZslExpiry() {
+        if (rawZslExpiryScheduled) return
+        val deadline = rawZslCache.nextExpiryElapsedNs ?: return
+        val delayNs = (deadline - SystemClock.elapsedRealtimeNanos()).coerceAtLeast(1L)
+        rawZslExpiryScheduled = cameraHandler?.postDelayed(rawZslExpiry, (delayNs + 999_999L) / 1_000_000L) == true
+    }
+
+    private fun clearRawZslFrames() {
+        cameraHandler?.removeCallbacks(rawZslExpiry)
+        rawZslExpiryScheduled = false
+        rawZslCache.clear()
+    }
+
+    private fun discardFailedRawPreviewFrame(frameNumber: Long) {
+        val timestamp = rawPreviewStartedTimestamps.remove(frameNumber) ?: return
+        pendingRawPreviewImages.remove(timestamp)?.close()
+        pendingImages.remove(timestamp)?.close()
+    }
+
+    private fun noteRawPreviewFailure(request: CaptureRequest, frameNumber: Long, failure: RawPreviewFailure) {
+        if (request !== rawZslRepeatingRequest || frameNumber <= lastPublishedRawPreviewFrameNumber) return
+
+        // The result error and the lost RAW buffer for one frame can arrive in either order.
+        val previous = pendingRawPreviewFailures.put(frameNumber, failure)
+        if (pendingRawPreviewFailures.size > RAW_PREVIEW_FAILURE_HISTORY) {
+            pendingRawPreviewFailures.remove(pendingRawPreviewFailures.keys.first())
+        }
+        if (previous == null || previous == failure) return
+
+        fallbackFromRawPreview("lost both result and RAW buffer for frame $frameNumber") {
+            request === rawZslRepeatingRequest && frameNumber > lastPublishedRawPreviewFrameNumber
+        }
+    }
+
+    private fun clearRawPreview() {
+        rawPreviewReader = null
+        rawPreviewLensId = null
+        rawPreviewBlackBorderCrop = null
+        rawZslRepeatingRequest = null
+        rawZslCameraId = null
+        clearRawZslFrames()
+        rawPreviewWatchdog?.let { cameraHandler?.removeCallbacks(it) }
+        rawPreviewWatchdog = null
+        pendingRawPreviewFallback?.let { cameraHandler?.removeCallbacks(it) }
+        pendingRawPreviewFallback = null
+        previewRawChannel.stopMonitoring()
+        previewRawChannel.isActive = false
+        previewRawChannel.discard()
+        rawPreviewStartedTimestamps.clear()
+        pendingRawPreviewResults.clear()
+        pendingRawPreviewFailures.clear()
+        pendingRawPreviewImages.values.forEach(SafeImage::close)
+        pendingRawPreviewImages.clear()
+        lastPublishedRawPreviewTimestampNs = 0L
+        lastPublishedRawPreviewFrameNumber = -1L
+        lastPublishedRawPreviewAtMs = -1L
+    }
+
+    private fun rawPreviewCfaOverride(state: CameraState): Int? =
+        RawCfaCorrection.patternFromMode(state.rawCfaCorrectionModes[state.currentCameraId])
+            ?.takeUnless { state.ultraHighResolutionEnabled && RawMetadata.isQuadBayer(it) }
+
+    private fun supportsRawPreviewCfa(characteristics: CameraCharacteristics, state: CameraState): Boolean {
+        val cfa = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+        val cameraBayerPatterns = CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB..
+            CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR
+        return cfa != null && cfa in cameraBayerPatterns &&
+            rawPreviewCfaOverride(state)?.let { !RawMetadata.isQuadBayer(it) } != false
+    }
 
     // 锐化等级 (0=Off, 1=Fast, 2=High Quality, 3=Zero Shutter Lag/Real-time)
     private var edgeLevel = 1
@@ -313,7 +621,18 @@ class Camera2Controller(private val context: Context) {
     private var cachedCharacteristicsCameraId: String = ""
     private var activeOpenCameraId: String = ""
     private var activeOutputPhysicalCameraId: String? = null
+    @Volatile
+    private var activeOpticalCameraId: String? = null
+    @Volatile
+    private var hasOpticalInversionHistory = false
+    private val opticalFrameInversions = TreeMap<Long, Boolean>()
+    private var apertureSelectedCameraId: String = ""
+    private var apertureCameraId: String? = null
+    private var lensAperture = LensApertureCapabilities()
+    private var defaultPreviewAperture: Float? = null
+    private val requestedAperturesByCamera = mutableMapOf<String, Float>()
     private val failedPhysicalOutputProfiles = mutableSetOf<PhysicalOutputFailureKey>()
+    private val failedLogicalRawOutputProfiles = mutableSetOf<Pair<String, Int>>()
     // "streamCameraId:format" profiles whose high-resolution-only capture size failed session configuration
     private val failedHighResolutionCaptureProfiles = mutableSetOf<String>()
     private var activeHighResolutionCaptureProfile: String? = null
@@ -341,11 +660,19 @@ class Camera2Controller(private val context: Context) {
     private var maxFaceCount: Int = 0
     private var faceDetectMode: Int = CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
     private var availableColorCorrectionModes: IntArray = intArrayOf()
-    private var awbColorTemperatureRange: Range<Int>? = null
-    private var lastWhiteBalanceResult: WhiteBalanceResultSnapshot? = null
-    private var manualWhiteBalanceAnchor: ManualWhiteBalanceAnchor? = null
+    private val calibratedWhiteBalanceRange = Range(
+        CameraWhiteBalanceCalibration.MIN_TEMPERATURE,
+        CameraWhiteBalanceCalibration.MAX_TEMPERATURE,
+    )
+    private var cctWhiteBalanceRange: Range<Int>? = null
+    private var whiteBalanceCameraId: String? = null
+    private var whiteBalanceCalibration: CameraWhiteBalanceCalibration? = null
+    private var latestAutoWhiteBalanceReference: AutoWhiteBalanceReference? = null
     @Volatile
     private var requestedRawCaptureEnabled = false
+    @Volatile
+    private var requestedRawCaptureFormat = RawCaptureFormat.AUTO
+    private val applyRawCaptureOutput = Runnable { restartCameraForRawCaptureOutputMismatch("RAW settings changed") }
     private var isRawSupported = false
     private var isP010Supported = false
     private var isStreamUseCaseSupported = false
@@ -354,6 +681,8 @@ class Camera2Controller(private val context: Context) {
     private var availableCaptureRequestKeyNames: Set<String>? = null
     private var availableAeModes: IntArray = intArrayOf()
     private var availableAwbModes: IntArray = intArrayOf()
+    private val supportsManualSensorExposure: Boolean
+        get() = isManualSensorSupported && CaptureRequest.CONTROL_AE_MODE_OFF in availableAeModes
     private val videoTimingDiagnosticsEnabled = BuildConfig.DEBUG &&
         com.hinnka.mycamera.utils.SystemPropertiesUtil.get("debug.photon.video.timing") == "true"
     private var videoCaptureStatsWindowStartMs: Long = 0L
@@ -368,6 +697,9 @@ class Camera2Controller(private val context: Context) {
 
     private val _state = MutableStateFlow(CameraState())
     val state: StateFlow<CameraState> = _state.asStateFlow()
+
+    private val _photoCaptureCapabilities = MutableStateFlow(PhotoCaptureCapabilities())
+    val photoCaptureCapabilities: StateFlow<PhotoCaptureCapabilities> = _photoCaptureCapabilities.asStateFlow()
 
     @Volatile
     var retainCaptureSettingsEnabled: Boolean = false
@@ -430,21 +762,30 @@ class Camera2Controller(private val context: Context) {
     private class PhotoCaptureContext(
         val id: Long,
         var state: CameraState,
+        val photoCaptureOptions: PhotoCaptureOptions,
         val reader: ImageReader,
         val expectedFrames: Int,
         val characteristics: CameraCharacteristics?,
         val physicalCameraId: String?,
+        val opticalCameraId: String,
         val continuousBurst: Boolean = false,
+        val cachedFrameCount: Int = 0,
         val captureTime: Long = System.currentTimeMillis(),
         val exposureCompensationStep: Float,
+        val ultraHighResolutionAttempt: UltraHighResolutionAttempt? = null,
     ) {
+        val freshFrameCount: Int get() = expectedFrames - cachedFrameCount
         var reservedFrames = expectedFrames
         var submitted = false
         var sequenceCompleted = false
         var failed = false
         var delivered = false
-        var livePhotoStartTimestampUs: Long? = null
+        var livePhotoCapture: LivePhotoRecorder.Capture? = null
+        var rawZslAnchorTimestampNs: Long? = null
+        var cachedAnchorInfo: CaptureInfo? = null
         var animationCaptureResult: TotalCaptureResult? = null
+        var inspectRawIspCcm = false
+        var previewColorResult: TotalCaptureResult? = null
         var timeout: Runnable? = null
         val timestamps = mutableSetOf<Long>()
         val startedFrameNumbers = mutableSetOf<Long>()
@@ -467,19 +808,30 @@ class Camera2Controller(private val context: Context) {
     @Volatile
     private var lastCaptureResult: TotalCaptureResult? = null
 
-    @Volatile
-    private var enginePreviewEnabled = false
-    private val _enginePreviewSource = MutableStateFlow<RawEnginePreviewSource?>(null)
-    val enginePreviewSource: StateFlow<RawEnginePreviewSource?> = _enginePreviewSource.asStateFlow()
+    internal class YuvEnginePreviewSession(val lensId: String) {
+        private val _source = MutableStateFlow<RawEnginePreviewSource?>(null)
+        val source = _source.asStateFlow()
+        private var lastMetadataFailure: String? = null
+
+        val needsMetadata: Boolean
+            get() = _source.subscriptionCount.value > 0
+
+        fun publishSource(source: RawEnginePreviewSource?, error: Exception? = null) {
+            val failure = error?.toString()
+            if (failure != null && failure != lastMetadataFailure) {
+                PLog.e(TAG, "Cannot resolve YUV preview metadata for lens $lensId", error)
+            }
+            lastMetadataFailure = failure
+            _source.value = source
+        }
+    }
+
+    private val _yuvEnginePreviewSession = MutableStateFlow<YuvEnginePreviewSession?>(null)
+    internal val yuvEnginePreviewSession = _yuvEnginePreviewSession.asStateFlow()
     private var enginePreviewCharacteristics: CameraCharacteristics? = null
     private var enginePreviewCalibration: RawCameraCalibration? = null
     private var enginePreviewCalibrationMode: RawColorCalibrationMode? = null
     private var latestEnginePreviewResult: TotalCaptureResult? = null
-
-    fun setEnginePreviewMetadataEnabled(enabled: Boolean) {
-        enginePreviewEnabled = enabled
-        if (!enabled) _enginePreviewSource.value = null
-    }
 
     /** Snapshot metadata on its owning camera thread, without changing live-preview subscriptions. */
     fun captureEnginePreviewSource(onCaptured: (RawEnginePreviewSource?) -> Unit) {
@@ -497,9 +849,21 @@ class Camera2Controller(private val context: Context) {
 
     private fun updateEnginePreviewSource(result: TotalCaptureResult) {
         latestEnginePreviewResult = result
-        if (!enginePreviewEnabled) return
-        val source = resolveEnginePreviewSource(result)
-        if (enginePreviewEnabled) _enginePreviewSource.value = source
+        val session = _yuvEnginePreviewSession.value ?: return
+        if (!session.needsMetadata) return
+        try {
+            session.publishSource(resolveEnginePreviewSource(result))
+        } catch (error: Exception) {
+            session.publishSource(null, error)
+        }
+    }
+
+    private fun clearEnginePreviewSession() {
+        latestEnginePreviewResult = null
+        _yuvEnginePreviewSession.value = null
+        enginePreviewCharacteristics = null
+        enginePreviewCalibration = null
+        enginePreviewCalibrationMode = null
     }
 
     private fun resolveEnginePreviewSource(result: TotalCaptureResult): RawEnginePreviewSource? {
@@ -570,29 +934,64 @@ class Camera2Controller(private val context: Context) {
     private fun reservePhotoCapture(
         state: CameraState,
         reader: ImageReader,
+        photoCaptureOptions: PhotoCaptureOptions,
         continuousBurst: Boolean = false,
+        cachedFrames: Collection<RawZslFrameCache.Frame> = emptyList(),
     ): PhotoCaptureContext? {
         val frameCount = if (continuousBurst) BURST_CAPTURE_BATCH_SIZE else captureImageRequestCount(state, reader)
-        val occupied = openImagesCount.get() + reservedImageCount()
-        if (occupied + frameCount > CAPTURE_READER_MAX_IMAGES) {
-            PLog.w(TAG, "Capture rejected: occupied=$occupied requested=$frameCount capacity=$CAPTURE_READER_MAX_IMAGES")
-            return null
+        // The ZSL frames already occupy reader slots. Reserve only the missing frames.
+        val requested = frameCount - cachedFrames.size
+        check(requested >= 0)
+        var occupied = openImagesCount.get() + reservedImageCount()
+        while (occupied + requested > CAPTURE_READER_MAX_IMAGES) {
+            if (!rawZslCache.evictOldest()) {
+                PLog.w(TAG, "Capture rejected: occupied=$occupied requested=$requested capacity=$CAPTURE_READER_MAX_IMAGES")
+                return null
+            }
+            occupied = openImagesCount.get() + reservedImageCount()
         }
         val shot = PhotoCaptureContext(
             id = ++nextPhotoCaptureId,
             state = state,
+            photoCaptureOptions = resolvePhotoCaptureOptions(state, reader, photoCaptureOptions),
             reader = reader,
             expectedFrames = frameCount,
             characteristics = activeOutputPhysicalCameraId
                 ?.let { getCameraCharacteristicsOrNull(it, "capture snapshot") }
                 ?: getActiveOpenCameraCharacteristics(),
             physicalCameraId = activeOutputPhysicalCameraId,
+            opticalCameraId = activeOutputPhysicalCameraId ?: activeOpticalCameraId ?: getActiveOpenCameraId(),
             continuousBurst = continuousBurst,
+            cachedFrameCount = cachedFrames.size,
             exposureCompensationStep = state.getExposureCompensationStep(),
+            ultraHighResolutionAttempt = ultraHighResolutionAttempt,
         )
+        cachedFrames.forEach { accountAcquiredPhotoImage(shot, it.timestampNs) }
         photoCaptures[shot.id] = shot
-        PLog.d(TAG, "Capture reserved: id=${shot.id} frames=$frameCount occupied=$occupied")
+        PLog.d(TAG, "Capture reserved: id=${shot.id} frames=$frameCount cached=${cachedFrames.size} occupied=$occupied")
         return shot
+    }
+
+    private fun resolvePhotoCaptureOptions(
+        state: CameraState,
+        reader: ImageReader,
+        requested: PhotoCaptureOptions,
+    ): PhotoCaptureOptions {
+        if (!state.captureMode.isPhoto || state.isProfessionalMode ||
+            ultraHighResolutionAttempt != null || isRawCaptureReader(reader)
+        ) return PhotoCaptureOptions()
+
+        val supported = _photoCaptureCapabilities.value
+        val template = requested.template.takeIf { it in supported.templates } ?: PhotoCaptureTemplate.STILL_CAPTURE
+        val intent = requested.intent.takeIf { it in supported.intents } ?: PhotoCaptureIntent.DEFAULT
+        if (template != requested.template || intent != requested.intent) {
+            PLog.i(
+                TAG,
+                "Photo capture options for camera ${getActiveOpenCameraId()}: requested=$requested, " +
+                    "template=$template, intent=$intent",
+            )
+        }
+        return PhotoCaptureOptions(template = template, intent = intent)
     }
 
     private fun registerPhotoTimestamp(shot: PhotoCaptureContext, timestamp: Long) {
@@ -626,10 +1025,20 @@ class Camera2Controller(private val context: Context) {
         pendingFrameMetadata.remove(timestamp)
     }
 
-    private fun failPhotoCapture(shot: PhotoCaptureContext, reason: String, drainQueue: Boolean = true) {
+    private fun failPhotoCapture(
+        shot: PhotoCaptureContext,
+        reason: String,
+        drainQueue: Boolean = true,
+        retryUltra: Boolean = false,
+    ) {
         if (shot.failed || shot.delivered) return
         shot.failed = true
+        shot.livePhotoCapture?.let(livePhotoRecorder::cancelCapture)
+        shot.livePhotoCapture = null
         clearPhotoCaptureProgress(shot)
+        if (shot.ultraHighResolutionAttempt != null && shot.sequenceCompleted) {
+            _state.update { it.copy(isCapturing = false) }
+        }
         shot.timeout?.let { cameraHandler?.removeCallbacks(it) }
         shot.timeout = null
         shot.timestamps.forEach { timestamp ->
@@ -643,6 +1052,9 @@ class Camera2Controller(private val context: Context) {
         if (!shot.continuousBurst) onPhotoCaptureFailed?.invoke(shot.id)
         settleFailedPhotoCapture(shot)
         if (drainQueue) deliverNextPhotoCaptureIfReady()
+        if (retryUltra) shot.ultraHighResolutionAttempt?.let { attempt ->
+            retryUltraHighResolution(attempt, reason, cameraOpenGeneration, notifyCaptureFailure = true)
+        }
     }
 
     private fun disposeFailedPhotoCapture(shot: PhotoCaptureContext) {
@@ -680,20 +1092,25 @@ class Camera2Controller(private val context: Context) {
 
     private fun finishPhotoCaptureSequence(shot: PhotoCaptureContext, successful: Boolean) {
         shot.sequenceCompleted = true
+        shot.timeout?.let { cameraHandler?.removeCallbacks(it) }
+        shot.timeout = null
         clearPhotoCaptureProgress(shot)
         if (!successful) failPhotoCapture(shot, "capture sequence aborted")
         if (shot.failed) settleFailedPhotoCapture(shot)
         if (activePhotoCapture === shot) {
             activePhotoCapture = null
             burstGyroRecorder.stop()
+            val waitingForUltraImage = shot.ultraHighResolutionAttempt != null &&
+                !shot.failed && !hasAllPhotoFrames(shot)
             _state.update {
-                it.copy(isCapturing = false, hdrBracketCapturing = false, hdrBracketFrameCount = 0)
+                it.copy(isCapturing = waitingForUltraImage, hdrBracketCapturing = false, hdrBracketFrameCount = 0)
             }
-            resetPreviewAfterCapture(keepLivePhotoCapture = successful && !shot.failed)
+            resetPreviewAfterCapture()
         }
         if (!shot.failed) {
             if (!shot.continuousBurst) {
-                val captureInfo = rebuildCaptureInfo(
+                val ultraProfile = shot.ultraHighResolutionAttempt?.profile
+                val captureInfo = shot.cachedAnchorInfo ?: rebuildCaptureInfo(
                     result = shot.animationCaptureResult,
                     imageWidth = shot.reader.width,
                     imageHeight = shot.reader.height,
@@ -703,6 +1120,12 @@ class Camera2Controller(private val context: Context) {
                     captureState = shot.state,
                     captureTime = shot.captureTime,
                     exposureCompensationStep = shot.exposureCompensationStep,
+                ).copy(
+                    opticalCameraId = shot.physicalCameraId ?: shot.animationCaptureResult
+                        ?.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: shot.opticalCameraId,
+                    isUltraHighResolutionRaw = ultraProfile != null,
+                    ultraHighResolutionCfaMode = ultraProfile?.cfaMode,
+                    useDynamicRawWhiteLevel = ultraProfile?.useDynamicRawWhiteLevel == true,
                 )
                 try {
                     onPhotoCaptureCompleted?.invoke(shot.id, captureInfo)
@@ -713,7 +1136,7 @@ class Camera2Controller(private val context: Context) {
             deliverPhotoCaptureIfReady(shot)
             if (!shot.delivered && !hasAllPhotoFrames(shot)) {
                 val timeout = Runnable {
-                    failPhotoCapture(shot, "image delivery timed out after sequence completion")
+                    failPhotoCapture(shot, "image delivery timed out after sequence completion", retryUltra = true)
                     disposeFailedPhotoCapture(shot)
                 }
                 shot.timeout = timeout
@@ -722,7 +1145,7 @@ class Camera2Controller(private val context: Context) {
         }
         if (shot.continuousBurst) {
             if (successful && !shot.failed) {
-                checkBurstCaptureContinue()
+                checkBurstCaptureContinue(shot.photoCaptureOptions)
             } else if (_state.value.burstCapturing) {
                 burstCapturing = false
                 _state.update { it.copy(burstCapturing = false, isCapturing = false) }
@@ -757,11 +1180,19 @@ class Camera2Controller(private val context: Context) {
         shot.timeout = null
         photoCaptures.remove(shot.id)
         shot.timestamps.forEach { photoCaptureByTimestamp.remove(it) }
+        if (shot.ultraHighResolutionAttempt != null) {
+            _state.update { it.copy(isCapturing = false) }
+        }
         if (shot.continuousBurst) return
-        val photo = CapturedPhoto(shot.id, shot.state, shot.frames.values.toList())
+        val capture = shot.livePhotoCapture
+        shot.livePhotoCapture = null
+        val photo = CapturedPhoto(
+            shot.id, shot.state, shot.frames.values.toList(), shot.rawZslAnchorTimestampNs, capture,
+        )
         shot.frames.clear()
         val callback = onPhotoCaptureReady
         if (callback == null) {
+            capture?.let(livePhotoRecorder::cancelCapture)
             photo.frames.forEach { it.image.close() }
             onPhotoCaptureFailed?.invoke(shot.id)
             deliverNextPhotoCaptureIfReady()
@@ -773,6 +1204,9 @@ class Camera2Controller(private val context: Context) {
             photo.frames.forEach { it.image.close() }
             onPhotoCaptureFailed?.invoke(shot.id)
             PLog.e(TAG, "Photo capture callback failed: id=${shot.id}", e)
+        } finally {
+            // The callback claims the capture synchronously when it starts the export.
+            capture?.let(livePhotoRecorder::cancelCapture)
         }
         deliverNextPhotoCaptureIfReady()
     }
@@ -793,10 +1227,14 @@ class Camera2Controller(private val context: Context) {
         requests: List<CaptureRequest>,
         baseExposureResult: CaptureResult? = lastCaptureResult,
     ) {
-        check(requests.size == shot.expectedFrames) {
-            "Capture ${shot.id} reserved ${shot.expectedFrames} frames but built ${requests.size} requests"
+        check(requests.size == shot.freshFrameCount) {
+            "Capture ${shot.id} needs ${shot.freshFrameCount} new frames but built ${requests.size} requests"
         }
-        shot.livePhotoStartTimestampUs = livePhotoVideoStartTimestampUs
+        shot.inspectRawIspCcm = !shot.continuousBurst && isRawCaptureReader(shot.reader) &&
+            RawColorCalibrationPolicy.mode == RawColorCalibrationMode.AUTO
+        if (shot.inspectRawIspCcm && session === captureSession && _state.value.previewFirstFrameTimestampNs != null) {
+            shot.previewColorResult = latestEnginePreviewResult
+        }
         val captureSurface = shot.reader.surface
         // Sum the actual request plan so HDR frames with different exposures contribute
         // their own duration. Keep one timeline for the entire photo, including frame gaps.
@@ -851,7 +1289,7 @@ class Camera2Controller(private val context: Context) {
                 val timestamp = getCaptureTimestamp(result)
                 shot.startedFrameNumbers.remove(result.frameNumber)
                 if (timestamp == null) {
-                    failPhotoCapture(shot, "capture result has no timestamp")
+                    failPhotoCapture(shot, "capture result has no timestamp", retryUltra = true)
                     return
                 }
                 shot.timestampByFrameNumber[result.frameNumber] = timestamp
@@ -873,7 +1311,8 @@ class Camera2Controller(private val context: Context) {
                 } else {
                     pendingResults[timestamp] = result
                 }
-                if (request.tag !is MultiFrameCaptureRole || request.tag == MultiFrameCaptureRole.BASE) {
+                val role = request.operationTag as? MultiFrameCaptureRole
+                if (role == null || role == MultiFrameCaptureRole.BASE) {
                     lastCaptureResult = result
                 }
                 if (shot.state.hdrBracketCapturing) logHdrBracketActualExposure(request, result)
@@ -888,6 +1327,9 @@ class Camera2Controller(private val context: Context) {
             }
 
             override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) {
+                if (shot.ultraHighResolutionAttempt != null && captureSession === session) {
+                    failPhotoCapture(shot, "capture sequence aborted", retryUltra = true)
+                }
                 finishPhotoCaptureSequence(shot, successful = false)
             }
 
@@ -904,7 +1346,7 @@ class Camera2Controller(private val context: Context) {
                     shot.lostImageFrameNumbers.add(failure.frameNumber)
                     timestamp?.let { shot.expectedImageTimestamps.remove(it) }
                 }
-                failPhotoCapture(shot, "frame ${failure.frameNumber} failed: ${failure.reason}")
+                failPhotoCapture(shot, "frame ${failure.frameNumber} failed: ${failure.reason}", retryUltra = true)
             }
 
             override fun onCaptureBufferLost(
@@ -916,19 +1358,28 @@ class Camera2Controller(private val context: Context) {
                 if (target == captureSurface) {
                     shot.lostImageFrameNumbers.add(frameNumber)
                     shot.timestampByFrameNumber[frameNumber]?.let { shot.expectedImageTimestamps.remove(it) }
-                    failPhotoCapture(shot, "image buffer lost for frame $frameNumber")
+                    failPhotoCapture(shot, "image buffer lost for frame $frameNumber", retryUltra = true)
                 }
             }
         }
         session.captureBurst(requests, callback, cameraHandler)
         shot.submitted = true
+        if (shot.ultraHighResolutionAttempt != null) {
+            val timeout = Runnable {
+                failPhotoCapture(shot, "Ultra HD capture sequence timed out", retryUltra = true)
+                finishPhotoCaptureSequence(shot, successful = false)
+            }
+            shot.timeout = timeout
+            cameraHandler?.postDelayed(timeout, CAPTURE_IMAGE_DELIVERY_TIMEOUT_MS + estimatedDurationNs / 1_000_000L)
+        }
     }
 
-    private fun trackImage(image: Image?): SafeImage? {
-        if (image != null) {
-            openImagesCount.getAndIncrement()
-        }
-        return image?.let { SafeImage(it, this) }
+    private fun trackImage(image: Image?, ultraHighResolutionStill: Boolean = false): SafeImage? {
+        image ?: return null
+        openImagesCount.incrementAndGet()
+        if (!ultraHighResolutionStill) return SafeImage(image, this)
+        acquiredUltraHighResolutionStills.incrementAndGet()
+        return SafeImage(image, this) { acquiredUltraHighResolutionStills.decrementAndGet() }
     }
 
     private fun getCaptureTimestamp(result: TotalCaptureResult): Long? {
@@ -984,10 +1435,7 @@ class Camera2Controller(private val context: Context) {
         val sensitivityIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: return null
         val exposureProduct = RawExposureMath.productOrNull(exposureTimeNs, sensitivityIso)
             ?: return null
-        val desiredExposureProduct = RawExposureMath.productOrNull(
-            result.request.get(CaptureRequest.SENSOR_EXPOSURE_TIME),
-            result.request.get(CaptureRequest.SENSOR_SENSITIVITY),
-        )
+        val desiredExposureProduct = RawExposureMath.requestedProductOrNull(result.request)
         val channelNoiseProfile = captureChannelNoiseProfile(result)
         val framePhysicalCameraId = activeOutputPhysicalCameraId
             ?: result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
@@ -1010,7 +1458,7 @@ class Camera2Controller(private val context: Context) {
             rollingShutterSkewNs = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW),
             gyroWindow = burstGyroRecorder.exposureWindow(sensorTimestampNs, exposureTimeNs),
             channelNoiseProfile = channelNoiseProfile,
-            multiFrameCaptureRole = result.request.tag as? MultiFrameCaptureRole,
+            multiFrameCaptureRole = result.request.operationTag as? MultiFrameCaptureRole,
             desiredExposureProduct = desiredExposureProduct,
             dynamicBlackLevelByCfaPosition = result
                 .get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
@@ -1052,69 +1500,66 @@ class Camera2Controller(private val context: Context) {
             }
     }
 
-    private fun logRawColorMatrices(
-        characteristics: CameraCharacteristics,
-        result: CaptureResult,
+    private fun logRawIspCcmComparison(
+        shot: PhotoCaptureContext,
+        still: CaptureResult,
+        stillCameraId: String?,
+        stillActivePhysicalId: String?,
     ) {
-        val matrices = listOf(
-            "ColorMatrix1" to characteristics.get(
-                CameraCharacteristics.SENSOR_COLOR_TRANSFORM1
-            ),
-            "ColorMatrix2" to characteristics.get(
-                CameraCharacteristics.SENSOR_COLOR_TRANSFORM2
-            ),
-            "ForwardMatrix1" to characteristics.get(
-                CameraCharacteristics.SENSOR_FORWARD_MATRIX1
-            ),
-            "ForwardMatrix2" to characteristics.get(
-                CameraCharacteristics.SENSOR_FORWARD_MATRIX2
-            ),
-        )
-        val illuminant1 = characteristics.get(
-            CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1
-        )
-        val illuminant2 = characteristics.get(
-            CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2
-        )
+        shot.inspectRawIspCcm = false
+        val preview = shot.previewColorResult
+        shot.previewColorResult = null
+        val stillCcm = still.readMetadataOrNull(CaptureResult.COLOR_CORRECTION_TRANSFORM, stillCameraId)
+            ?.let(::extractMatrix3x3)
+        if (stillCcm != null && stillCcm.indices.any { index ->
+                val identity = if (index % 4 == 0) 1f else 0f
+                abs(stillCcm[index] - identity) >= 0.001f
+            }
+        ) return
+
+        val previewActivePhysicalId = preview?.readMetadataOrNull(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+        val previewFrame = if (preview != null) {
+            val physicalResults = preview.physicalCameraResults
+            stillCameraId?.let(physicalResults::get)
+                ?: previewActivePhysicalId?.let(physicalResults::get)
+                ?: preview
+        } else null
+        val previewCcm = previewFrame?.readMetadataOrNull(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+            ?.let(::extractMatrix3x3)
+
+        fun describe(frame: CaptureResult, ccm: FloatArray?): String {
+            val cameraId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) frame.cameraId else null
+            val request = frame.request
+            val gains = frame.readMetadataOrNull(CaptureResult.COLOR_CORRECTION_GAINS, cameraId)
+                ?.let { listOf(it.red, it.greenEven, it.greenOdd, it.blue) }
+            val timestamp = frame.readMetadataOrNull(CaptureResult.SENSOR_TIMESTAMP, cameraId)
+            return "frame=${frame.frameNumber} camera=$cameraId ts=$timestamp " +
+                "ccmRequest=${request.get(CaptureRequest.COLOR_CORRECTION_MODE)} " +
+                "ccmResult=${frame.readMetadataOrNull(CaptureResult.COLOR_CORRECTION_MODE, cameraId)} " +
+                "awbRequest=${request.get(CaptureRequest.CONTROL_AWB_MODE)} " +
+                "awbLock=${request.get(CaptureRequest.CONTROL_AWB_LOCK)} " +
+                "awbState=${frame.readMetadataOrNull(CaptureResult.CONTROL_AWB_STATE, cameraId)} " +
+                "gains=$gains ccm=${ccm?.contentToString()}"
+        }
 
         PLog.i(
             TAG,
-            buildString {
-                appendLine(
-                    "RAW color matrices: frame=${result.frameNumber}, " +
-                        "timestamp=${result.get(CaptureResult.SENSOR_TIMESTAMP)}, " +
-                        "referenceIlluminant1=$illuminant1, referenceIlluminant2=$illuminant2"
-                )
-                matrices.forEachIndexed { index, (name, matrix) ->
-                    append(name)
-                    append(" = ")
-                    append(formatColorSpaceTransform(matrix))
-                    if (index != matrices.lastIndex) appendLine()
-                }
-            }
+            "RAW_ISP_CCM_COMPARISON captureId=${shot.id} selected=${shot.state.currentCameraId} " +
+                "rawCamera=$stillCameraId stillActivePhysical=$stillActivePhysicalId " +
+                "previewActivePhysical=$previewActivePhysicalId " +
+                "still={${describe(still, stillCcm)}} preview={${previewFrame?.let { describe(it, previewCcm) }}}",
         )
-    }
-
-    private fun formatColorSpaceTransform(transform: ColorSpaceTransform?): String {
-        if (transform == null) return "null"
-        return (0 until 3).joinToString(prefix = "[", postfix = "]", separator = ", ") { row ->
-            (0 until 3).joinToString(prefix = "[", postfix = "]", separator = ", ") { col ->
-                val value = transform.getElement(col, row)
-                "${value.numerator}/${value.denominator} (${value.toDouble()})"
-            }
-        }
     }
 
     // 快门音效播放回调
     var onPlayShutterSound: (() -> Unit)? = null
 
-    // Live Photo 录制状态
-    var onLivePhotoVideoCaptured: ((java.io.File, Long) -> Unit)? = null
-
     // 相机错误回调（供上层处理错误恢复）
     // errorCode: CameraDevice 的错误代码或自定义错误码
     // canRetry: 是否可以重试打开相机
     var onCameraError: ((errorCode: Int, message: String, canRetry: Boolean) -> Unit)? = null
+    var onUltraHighResolutionFailure: ((exhausted: Boolean) -> Unit)? = null
+    var onRawPreviewFallback: (() -> Unit)? = null
 
     fun onImageRelease() {
         if (openImagesCount.decrementAndGet() == 0) {
@@ -1148,6 +1593,9 @@ class Camera2Controller(private val context: Context) {
             frameNumber: Long
         ) {
             super.onCaptureStarted(session, request, timestamp, frameNumber)
+            if (session === captureSession && rawPreviewReader != null) {
+                noteRawPreviewStarted(frameNumber, timestamp)
+            }
             val tag = request.tag as? StillFlashRequestTag ?: return
             val pending = stillFlashPrecapture ?: return
             if (tag.generation == pending.generation && tag.phase == pending.phase && tag.isTrigger) {
@@ -1160,6 +1608,12 @@ class Camera2Controller(private val context: Context) {
             request: CaptureRequest,
             failure: CaptureFailure,
         ) {
+            if (session === captureSession && rawPreviewReader != null) {
+                discardFailedRawPreviewFrame(failure.frameNumber)
+                if (failure.reason == CaptureFailure.REASON_ERROR && failure.wasImageCaptured()) {
+                    noteRawPreviewFailure(request, failure.frameNumber, RawPreviewFailure.RESULT)
+                }
+            }
             val flashTag = request.tag as? StillFlashRequestTag
             if (flashTag != null) {
                 val pending = stillFlashPrecapture ?: return
@@ -1167,6 +1621,18 @@ class Camera2Controller(private val context: Context) {
                     abortStillFlashPrecapture("request failed: frame=${failure.frameNumber} reason=${failure.reason}")
                 }
                 return
+            }
+        }
+
+        override fun onCaptureBufferLost(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            target: Surface,
+            frameNumber: Long,
+        ) {
+            if (session === captureSession && target == rawPreviewReader?.surface) {
+                discardFailedRawPreviewFrame(frameNumber)
+                noteRawPreviewFailure(request, frameNumber, RawPreviewFailure.BUFFER)
             }
         }
 
@@ -1187,13 +1653,24 @@ class Camera2Controller(private val context: Context) {
         ) {
             super.onCaptureCompleted(session, request, result)
 
-            if (session === captureSession && _state.value.previewFirstFrameTimestampNs == null) {
-                result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { timestamp ->
-                    _state.update { it.copy(previewFirstFrameTimestampNs = timestamp) }
+            if (session === captureSession) {
+                val physicalCameraId = activeOutputPhysicalCameraId
+                    ?: result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                val cameraId = physicalCameraId ?: getActiveOpenCameraId()
+                val physicalResult = physicalCameraId?.let { result.physicalCameraResults[it] }
+                val externalLens = realtimeStabilizationCoordinator.externalLensStabilizationConfig
+                activeOpticalCameraId = cameraId
+                recordOpticalFrameInversion(result, physicalResult, externalLens.isInvertedFor(cameraId))
+                if (rawPreviewReader != null) matchRawPreviewResult(result)
+                if (_state.value.previewFirstFrameTimestampNs == null) {
+                    result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { timestamp ->
+                        _state.update { it.copy(previewFirstFrameTimestampNs = timestamp) }
+                    }
+                }
+                if (session === captureSession) {
+                    submitCurrentStabilizationResult(request, result, cameraId, physicalResult, externalLens)
                 }
             }
-
-            submitCurrentStabilizationResult(session, request, result)
 
             lastCaptureResult = result
             logVideoCaptureStats(result)
@@ -1276,7 +1753,7 @@ class Camera2Controller(private val context: Context) {
                         } else {
                             sceneChangeFrameCount++
                             if (sceneChangeFrameCount >= SCENE_CHANGE_CONFIRM_FRAMES) {
-                                restoreContinuousAf()
+                                restoreContinuousAf(preserveMeteringPoint = _state.value.focusPointSource == FocusPointSource.EYE)
                             }
                         }
                     } else {
@@ -1294,86 +1771,39 @@ class Camera2Controller(private val context: Context) {
                     || aeMode == CaptureResult.CONTROL_AE_MODE_ON_AUTO_FLASH
                     || aeMode == CaptureResult.CONTROL_AE_MODE_ON_ALWAYS_FLASH
             val exposureCompensation = result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION) ?: 0
-            val awbMode = result.get(CaptureResult.CONTROL_AWB_MODE) ?: _state.value.awbMode
-            val whiteBalanceResult = readWhiteBalanceResult(result, awbMode)
-            lastWhiteBalanceResult = whiteBalanceResult
-            val actualAwbTemperature =
-                whiteBalanceResult.colorTemperature ?: whiteBalanceResult.gains?.let(::estimateKelvinFromRggbGains)
-            val actualAwbGains = whiteBalanceResult.gains?.toStateGains()
-            val awbRange = resolveAwbTemperatureRange()
-            val canAdjustWhiteBalance =
-                if (_state.value.awbMode == CameraMetadata.CONTROL_AWB_MODE_OFF) {
-                    manualWhiteBalanceAnchor != null
-                } else {
-                    canAdjustManualWhiteBalance(whiteBalanceResult)
-                }
-            val aperture = result.get(CaptureResult.LENS_APERTURE)
+            if (session === captureSession && apertureSelectedCameraId == _state.value.currentCameraId) {
+                updatePhysicalApertureFromResult(result)
+            }
             val focusDistance = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f
 
             // 关键修复：只在自动曝光模式下更新 ISO 和快门速度
             // 手动模式下保持用户设置不变（因为预览使用的是限制后的曝光时间，不是用户设置的值）
-            // 这些字段只用于 UI 展示和元数据回退；手动/半自动请求构建器读取的是
-            // 用户设置值，不经过此处，因此可以安全地做变更检测与节流。
-            val current = _state.value
-            val newIso = if (isAutoExposure && current.isIsoAuto) actualIso ?: current.iso else current.iso
-            val newShutterSpeed =
-                if (isAutoExposure && current.isShutterSpeedAuto) actualExposureTimeNs ?: current.shutterSpeed
-                else current.shutterSpeed
-            // In-flight results must not undo a user's WB mode change. A session without
-            // a manual anchor still reports the automatic fallback used by the request.
-            val newAwbMode = if (current.awbMode == CameraMetadata.CONTROL_AWB_MODE_OFF &&
-                manualWhiteBalanceAnchor == null
-            ) awbMode else current.awbMode
-            val newActualAwbTemperature = actualAwbTemperature
-            val newActualAwbTint = whiteBalanceResult.colorTint
-            val newActualAwbGains = actualAwbGains
-            val newCanAdjustWhiteBalance = canAdjustWhiteBalance
-            val newSupportsCctWhiteBalance = supportsCctWhiteBalance()
-            val newAwbTemperatureMin = awbRange.lower
-            val newAwbTemperatureMax = awbRange.upper
-            val newPhysicalAperture = aperture ?: current.physicalAperture
-            // 手动对焦保留用户目标值，避免镜头移动中的回报值改变后续拍摄和预览请求。
-            val newFocusDistance = if (current.isAutoFocus) focusDistance else current.focusDistance
-
-            // 离散字段（模式/能力/范围）变更立即发布；连续遥测字段（ISO/快门/AWB/对焦距离）
-            // 每帧抖动，最多约 10Hz 发布，避免 30-60fps 下每帧复制 142 字段的状态对象。
-            val discreteChanged = newAwbMode != current.awbMode ||
-                newCanAdjustWhiteBalance != current.canAdjustWhiteBalance ||
-                newSupportsCctWhiteBalance != current.supportsCctWhiteBalance ||
-                newAwbTemperatureMin != current.awbTemperatureMin ||
-                newAwbTemperatureMax != current.awbTemperatureMax
-            val telemetryChanged = newIso != current.iso ||
-                newShutterSpeed != current.shutterSpeed ||
-                newActualAwbTemperature != current.actualAwbTemperature ||
-                newActualAwbTint != current.actualAwbTint ||
-                newActualAwbGains != current.actualAwbGains ||
-                newPhysicalAperture != current.physicalAperture ||
-                newFocusDistance != current.focusDistance
-            val nowMs = SystemClock.elapsedRealtime()
-            if (discreteChanged || (telemetryChanged && nowMs - lastTelemetryStateUpdateMs >= TELEMETRY_UPDATE_INTERVAL_MS)) {
-                lastTelemetryStateUpdateMs = nowMs
-                _state.value = current.copy(
-                    iso = newIso,
-                    shutterSpeed = newShutterSpeed,
-                    awbMode = newAwbMode,
-                    actualAwbTemperature = newActualAwbTemperature,
-                    actualAwbTint = newActualAwbTint,
-                    actualAwbGains = newActualAwbGains,
-                    canAdjustWhiteBalance = newCanAdjustWhiteBalance,
-                    supportsCctWhiteBalance = newSupportsCctWhiteBalance,
-                    awbTemperatureMin = newAwbTemperatureMin,
-                    awbTemperatureMax = newAwbTemperatureMax,
-                    physicalAperture = newPhysicalAperture,
-                    focusDistance = newFocusDistance
-                )
-            }
-            pendingRetainedAwbTemperature?.let { temperature ->
-                if (canAdjustManualWhiteBalance(whiteBalanceResult)) {
-                    setAwbTemperature(temperature)
-                    if (pendingRetainedAwbTemperature == null) {
-                        PLog.d(TAG, "Restored retained white balance: ${temperature}K")
-                    }
+            val currentState = _state.value
+            val readAutoExposure = session === captureSession && isAutoExposure &&
+                currentState.currentCameraId == apertureSelectedCameraId &&
+                usesCameraAutoExposure(currentState)
+            val newIso = if (readAutoExposure && currentState.isIsoAuto) actualIso ?: currentState.iso else currentState.iso
+            val newShutterSpeed = if (readAutoExposure && currentState.isShutterSpeedAuto) actualExposureTimeNs
+                ?: currentState.shutterSpeed else currentState.shutterSpeed
+            // Manual focus keeps the user target; lens movement must not rewrite it.
+            val newFocusDistance = if (currentState.isAutoFocus) focusDistance else currentState.focusDistance
+            // ISO/shutter/focus are continuous telemetry: publish at most ~10Hz on change.
+            val telemetryChanged = newIso != currentState.iso ||
+                newShutterSpeed != currentState.shutterSpeed ||
+                newFocusDistance != currentState.focusDistance
+            if (telemetryChanged) {
+                val nowMs = SystemClock.elapsedRealtime()
+                if (nowMs - lastTelemetryStateUpdateMs >= TELEMETRY_UPDATE_INTERVAL_MS) {
+                    lastTelemetryStateUpdateMs = nowMs
+                    _state.value = currentState.copy(
+                        iso = newIso,
+                        shutterSpeed = newShutterSpeed,
+                        focusDistance = newFocusDistance
+                    )
                 }
+            }
+            if (session === captureSession && apertureSelectedCameraId == currentState.currentCameraId) {
+                updateWhiteBalanceFromPreview(result)
             }
         }
     }
@@ -1509,10 +1939,22 @@ class Camera2Controller(private val context: Context) {
             "Preview surface unavailable for photo preparation"
         }
         return device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-            // The photo viewfinder is also the EIS input. Keep feeding it through
-            // previewCallback so trigger frames retain matching CaptureResult metadata.
-            addTarget(previewTarget)
+            // These requests use previewCallback so all their frame timestamps can be matched.
+            addPreviewTargets(this, previewTarget, activeStabilizationInput != null)
         }
+    }
+
+    private fun addPreviewTargets(
+        builder: CaptureRequest.Builder,
+        previewTarget: Surface,
+        stabilize: Boolean,
+    ) {
+        val rawTarget = rawPreviewReader?.surface
+        rawTarget?.let(builder::addTarget)
+        if (rawTarget == null || (stabilize && previewTarget !== rawTarget)) {
+            builder.addTarget(previewTarget)
+        }
+        ultraHighResolutionCompanionReader?.surface?.let(builder::addTarget)
     }
 
     private fun buildStillFlashPreviewRequest(
@@ -1725,7 +2167,7 @@ class Camera2Controller(private val context: Context) {
                     CaptureRequest.CONTROL_CAPTURE_INTENT_PREVIEW
                 )
                 applyBaseCameraSettings(this, isCapture = false)
-                if (_state.value.isAutoExposure) {
+                if (usesCameraAutoExposure(_state.value)) {
                     set(
                         CaptureRequest.CONTROL_AE_MODE,
                         resolveSupportedAeMode(CaptureRequest.CONTROL_AE_MODE_ON)
@@ -1768,7 +2210,9 @@ class Camera2Controller(private val context: Context) {
             aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
             aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
         val awbState = result.get(CaptureResult.CONTROL_AWB_STATE)
-        val awbReady = awbState == null || awbState == CaptureResult.CONTROL_AWB_STATE_CONVERGED
+        val awbReady = result.get(CaptureResult.CONTROL_AWB_MODE) == CaptureResult.CONTROL_AWB_MODE_OFF ||
+            awbState == null ||
+            awbState == CaptureResult.CONTROL_AWB_STATE_CONVERGED
         return aeReady && awbReady && isTorchWarmupAfReady(result)
     }
 
@@ -1868,7 +2312,7 @@ class Camera2Controller(private val context: Context) {
                     CaptureRequest.CONTROL_CAPTURE_INTENT_PREVIEW
                 )
                 applyBaseCameraSettings(this, isCapture = false)
-                if (_state.value.isAutoExposure) {
+                if (usesCameraAutoExposure(_state.value)) {
                     set(
                         CaptureRequest.CONTROL_AE_MODE,
                         resolveSupportedAeMode(CaptureRequest.CONTROL_AE_MODE_ON)
@@ -1885,8 +2329,9 @@ class Camera2Controller(private val context: Context) {
             }
             val torchRequest = torchRequestBuilder.build()
 
+            previewModifiedForCapture = true
             session.setRepeatingRequest(torchRequest, previewCallback, handler)
-            multiFrameTorchWarmupNeedsAePrecapture = _state.value.isAutoExposure &&
+            multiFrameTorchWarmupNeedsAePrecapture = usesCameraAutoExposure(_state.value) &&
                 torchRequest.get(CaptureRequest.CONTROL_AE_MODE) != CaptureRequest.CONTROL_AE_MODE_OFF &&
                 isAePrecaptureSupported()
             val timeout = Runnable {
@@ -1938,6 +2383,7 @@ class Camera2Controller(private val context: Context) {
             null
         }
         isCaptureFocusFrozen = true
+        previewModifiedForCapture = true
         submitStillFlashPhase(pending, StillFlashPhase.APPLYING_SESSION)
     }
 
@@ -2008,7 +2454,7 @@ class Camera2Controller(private val context: Context) {
             } else {
                 val characteristics = getCameraCharacteristicsCached(cameraId)
                 val previewSize = when (state.captureMode) {
-                    CaptureMode.PHOTO -> CameraUtils.getFixedPreviewSize(
+                    CaptureMode.PHOTO, CaptureMode.PORTRAIT -> CameraUtils.getFixedPreviewSize(
                         characteristics,
                         state.aspectRatio,
                     )
@@ -2079,18 +2525,29 @@ class Camera2Controller(private val context: Context) {
             )
         }
 
-        // 默认选择主摄
-        val defaultCamera = cameras.firstOrNull { it.cameraId == preferredCameraId }
-            ?: cameras.firstOrNull { it.lensType == LensType.BACK_MAIN }
+        val preferredCamera = cameras.firstOrNull { it.cameraId == preferredCameraId }
+        val defaultCamera = cameras.firstOrNull { it.lensType == LensType.BACK_MAIN }
             ?: cameras.firstOrNull { it.lensFacing == CameraCharacteristics.LENS_FACING_BACK }
             ?: cameras.firstOrNull()
 
-        PLog.i(TAG, "选择默认摄像头: ${defaultCamera?.cameraId}, 类型: ${defaultCamera?.lensType}")
-
-        _state.value = _state.value.copy(
-            availableCameras = cameras,
-            currentCameraId = defaultCamera?.cameraId ?: "",
-            currentLensType = defaultCamera?.lensType ?: LensType.BACK_MAIN
+        _state.update { state ->
+            val discovered = state.copy(availableCameras = cameras)
+            when {
+                preferredCamera != null -> discovered.withSelectedCamera(preferredCamera, state.zoomRatio)
+                defaultCamera == null -> discovered.withoutPhysicalAperture().copy(
+                    currentCameraId = "",
+                    currentLensType = LensType.BACK_MAIN,
+                )
+                state.captureMode == CaptureMode.PORTRAIT -> discovered
+                    .withSelectedCamera(defaultCamera, state.zoomRatio)
+                    .withPortraitDefaultLens(defaultCamera.lensFacing)
+                else -> discovered.withSelectedCamera(defaultCamera, state.zoomRatio)
+            }
+        }
+        val selected = _state.value
+        PLog.i(
+            TAG,
+            "选择默认摄像头: ${selected.currentCameraId}, 类型: ${selected.currentLensType}, zoom=${selected.zoomRatio}"
         )
     }
 
@@ -2149,15 +2606,21 @@ class Camera2Controller(private val context: Context) {
     }
 
     private fun clearCameraCapabilityCache() {
-        latestEnginePreviewResult = null
-        _enginePreviewSource.value = null
-        enginePreviewCharacteristics = null
-        enginePreviewCalibration = null
-        enginePreviewCalibrationMode = null
+        clearEnginePreviewSession()
         cachedCharacteristics = null
         cachedCharacteristicsCameraId = ""
         activeOpenCameraId = ""
         activeOutputPhysicalCameraId = null
+        activeOpticalCameraId = null
+        synchronized(opticalFrameInversions) {
+            opticalFrameInversions.clear()
+            hasOpticalInversionHistory = false
+        }
+        apertureCameraId = null
+        apertureSelectedCameraId = ""
+        lensAperture = LensApertureCapabilities()
+        defaultPreviewAperture = null
+        _state.update { it.withoutPhysicalAperture() }
         cachedSensorOrientation = 0
         cachedLensFacing = CameraCharacteristics.LENS_FACING_BACK
         cachedHardwareLevel = CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED
@@ -2183,9 +2646,10 @@ class Camera2Controller(private val context: Context) {
         maxFaceCount = 0
         faceDetectMode = CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
         availableColorCorrectionModes = intArrayOf()
-        awbColorTemperatureRange = null
-        lastWhiteBalanceResult = null
-        manualWhiteBalanceAnchor = null
+        cctWhiteBalanceRange = null
+        whiteBalanceCameraId = null
+        whiteBalanceCalibration = null
+        latestAutoWhiteBalanceReference = null
         isRawSupported = false
         isP010Supported = false
         isStreamUseCaseSupported = false
@@ -2196,6 +2660,7 @@ class Camera2Controller(private val context: Context) {
     }
 
     private fun clearCameraSessionState(reason: String, closeImageReader: Boolean = true) {
+        cameraHandler?.removeCallbacks(applyRawCaptureOutput)
         burstCapturing = false
         _state.update { it.copy(burstCapturing = false) }
         photoCaptures.values.toList().forEach {
@@ -2216,27 +2681,36 @@ class Camera2Controller(private val context: Context) {
                 hdrBracketCapturing = false,
                 hdrBracketFrameCount = 0,
                 previewFirstFrameTimestampNs = null,
+                eyeMeteringPoint = null,
             )
         }
         previewSessionGeneration++
         previewUpdateScheduled.set(false)
-        livePhotoVideoStartTimestampUs = null
         clearPrecaptureTracking()
         clearMultiFrameTorchWarmupTracking()
         isMultiFrameTorchCaptureActive = false
         isContinuousBurstTorchActive = false
+        previewModifiedForCapture = false
         pendingCaptureDevice = null
         pendingCaptureReader = null
         pendingCaptureBaseExposureResult = null
         clearCaptureFocusState("session cleared: $reason")
         safeCloseCaptureSession(captureSession, reason)
         captureSession = null
-        _enginePreviewSource.value = null
+        clearRawPreview()
+        clearEnginePreviewSession()
         previewRequestBuilder = null
+        previewRawMeteringRequest = null
+        previewEyeMeteringRequest = null
         safeReleasePreviewSurface(reason)
         if (closeImageReader) {
             safeCloseImageReader(imageReader)
             imageReader = null
+            safeCloseImageReader(ultraHighResolutionPreviewReader)
+            ultraHighResolutionPreviewReader = null
+            ultraHighResolutionCompanionReader?.close()
+            ultraHighResolutionCompanionReader = null
+            ultraHighResolutionAttempt = null
         }
     }
 
@@ -2249,7 +2723,11 @@ class Camera2Controller(private val context: Context) {
         previewYuvReader = null
         try {
             // The reader owns its surface and outlives frames still leased to the renderer.
-            if (yuvReader != null) retirePreviewYuvReader(yuvReader) else surface?.release()
+            if (yuvReader != null) {
+                retirePreviewYuvReader(yuvReader)
+            } else if (surface != null && surface !== ultraHighResolutionPreviewReader?.surface) {
+                surface.release()
+            }
         } catch (e: Exception) {
             PLog.w(TAG, "Ignoring error while releasing preview surface ($reason): ${e.message}")
         }
@@ -2281,14 +2759,16 @@ class Camera2Controller(private val context: Context) {
                         PLog.w(TAG, "Cannot acquire shared preview YUV image: ${error.message}")
                         null
                     } ?: break
-                    if (stabilize) {
-                        submitCurrentStabilizationImage(image)
-                    } else {
-                        // Retain before publishing: preview may immediately consume and close its lease.
-                        if (recordYuv) videoRecorder.submitYuvFrame(image.retain())
-                        previewYuvChannel.publish(image)
-                        if (!fifo) break
+                    when {
+                        stabilize -> submitCurrentStabilizationImage(image)
+                        captureSession == null -> image.close()
+                        else -> {
+                            // Retain before publishing: preview may immediately consume and close its lease.
+                            if (recordYuv) videoRecorder.submitYuvFrame(image.retain())
+                            previewYuvChannel.publish(image)
+                        }
                     }
+                    if (!fifo) break
                 }
             }
             previewYuvReader = reader
@@ -2398,6 +2878,9 @@ class Camera2Controller(private val context: Context) {
         if (openGeneration != cameraOpenGeneration) {
             PLog.w(TAG, "Ignoring stale preview session failure: $reason")
             return
+        }
+        ultraHighResolutionAttempt?.let { attempt ->
+            if (retryUltraHighResolution(attempt, reason, openGeneration)) return
         }
         cameraOpenGeneration++
         if (error != null) {
@@ -2664,6 +3147,7 @@ class Camera2Controller(private val context: Context) {
         )
 
         var previewSize = _state.value.currentPreviewSize
+        val targetPhotoCaptureCapabilities: PhotoCaptureCapabilities
         availableCaptureRequestKeyNames = null
 
         try {
@@ -2691,6 +3175,7 @@ class Camera2Controller(private val context: Context) {
                 // 更新硬件能力缓存
                 val capabilities =
                     openCharacteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+                targetPhotoCaptureCapabilities = PhotoCaptureCapabilities.fromCamera(cachedHardwareLevel, capabilities)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     isStreamUseCaseSupported = capabilities.contains(
                         CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_STREAM_USE_CASE
@@ -2726,8 +3211,8 @@ class Camera2Controller(private val context: Context) {
                     characteristics = capabilityCharacteristics,
                     timingCharacteristics = openCharacteristics,
                 )
-                if (_state.value.captureMode == CaptureMode.PHOTO &&
-                    _state.value.photoPreviewStabilizationEnabled &&
+                if (_state.value.captureMode.isPhoto &&
+                    _state.value.isPhotoPreviewStabilizationEnabled &&
                     !realtimeStabilizationCoordinator.isCurrentCameraSupported
                 ) {
                     PLog.e(
@@ -2787,14 +3272,14 @@ class Camera2Controller(private val context: Context) {
                     openCharacteristics.get(CameraCharacteristics.STATISTICS_INFO_MAX_FACE_COUNT) ?: 0
                 faceDetectMode = resolveFaceDetectMode(availableFaceDetectModes, maxFaceCount)
                 availableColorCorrectionModes = loadAvailableColorCorrectionModes(openCharacteristics)
-                awbColorTemperatureRange = loadAwbColorTemperatureRange(openCharacteristics)
-                lastWhiteBalanceResult = null
                 isRawSupported = resolveRawCaptureOutput(capabilityCharacteristics, outputPhysicalCameraId) != null
 
                 availableAeModes =
                     openCharacteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES) ?: intArrayOf()
                 availableAwbModes =
                     openCharacteristics.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: intArrayOf()
+                cctWhiteBalanceRange = loadCctWhiteBalanceRange(openCharacteristics)
+                configureWhiteBalanceOutput(capabilityCameraId, capabilityCharacteristics)
 
                 PLog.i(
                     TAG,
@@ -2818,13 +3303,24 @@ class Camera2Controller(private val context: Context) {
                 val resolvedVideoPreviewSize = refreshVideoCapabilities(openCharacteristics)
                 previewSize = when (captureMode) {
                     CaptureMode.VIDEO -> resolvedVideoPreviewSize
-                    CaptureMode.PHOTO -> CameraUtils.getFixedPreviewSize(openCharacteristics, _state.value.aspectRatio)
+                    CaptureMode.PHOTO, CaptureMode.PORTRAIT -> CameraUtils.getFixedPreviewSize(
+                        openCharacteristics,
+                        _state.value.aspectRatio,
+                    )
                 }
                 surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
 
-                if (_state.value.useLivePhoto && captureMode == CaptureMode.PHOTO) {
-                    livePhotoRecorder.startRecording()
+                val profile = if (cameraId == openCameraId && outputPhysicalCameraId == null &&
+                    selectedCamera?.isVirtualIszLens != true
+                ) UltraHighResolutionProfiles.find(openCameraId, openCharacteristics) else null
+                val variant = profile?.variants?.firstOrNull {
+                    failedUltraHighResolutionVariants[openCameraId]?.contains(it) != true
                 }
+                ultraHighResolutionAttempt = if (captureMode == CaptureMode.PHOTO &&
+                    _state.value.ultraHighResolutionEnabled && profile != null && variant != null
+                ) {
+                    UltraHighResolutionAttempt(openCameraId, profile, variant)
+                } else null
 
                 PLog.i(
                     TAG, "Camera characteristics cached - selected=$cameraId, open=$openCameraId, " +
@@ -2837,7 +3333,7 @@ class Camera2Controller(private val context: Context) {
                             "AF modes: ${availableAfModes.joinToString()}, " +
                             "AWB modes: ${availableAwbModes.joinToString()}, " +
                             "ColorCorrection modes: ${availableColorCorrectionModes.joinToString()}, " +
-                            "CCT range: ${awbColorTemperatureRange}"
+                            "CCT range: $cctWhiteBalanceRange"
                 )
 
                 val selectableNrModes = buildSelectableNoiseReductionModes(availableNoiseReductionModes)
@@ -2860,15 +3356,10 @@ class Camera2Controller(private val context: Context) {
                     currentState.copy(
                         useRaw = requestedRawCaptureEnabled,
                         isRawSupported = isRawSupported,
+                        ultraHighResolutionSupported = variant != null,
+                        ultraHighResolutionEnabled = ultraHighResolutionAttempt != null,
                         isP010Supported = isP010Supported,
                         availableNrModes = selectableNrModes,
-                        supportsCctWhiteBalance = supportsCctWhiteBalance(),
-                        canAdjustWhiteBalance = false,
-                        actualAwbTemperature = null,
-                        actualAwbTint = null,
-                        actualAwbGains = null,
-                        awbTemperatureMin = resolveAwbTemperatureRange().lower,
-                        awbTemperatureMax = resolveAwbTemperatureRange().upper,
                         currentPreviewSize = previewSize,
                         currentCaptureSize = if (captureMode == CaptureMode.VIDEO) {
                             previewSize
@@ -2878,8 +3369,10 @@ class Camera2Controller(private val context: Context) {
                         minimumFocusDistance = minimumFocusDistance,
                         supportsPointAutoFocus = supportsPointAutoFocus,
                         supportsPointMetering = maxAeRegions > 0,
+                        supportsManualSensorExposure = supportsManualSensorExposure,
                     )
                 }
+                if (_state.value.isLivePhotoEnabled) livePhotoRecorder.startRecording()
                 refreshHyperfocalFocusDistanceIfEnabled(updatePreview = false)
                 applyRetainedCaptureSettings()
             } catch (e: Exception) {
@@ -2893,7 +3386,7 @@ class Camera2Controller(private val context: Context) {
                 return
             }
 
-            // 拍照模式的预览 Surface 是 YUV ImageReader，在下面确定最终预览尺寸后创建
+            // Photo preview is attached after the RAW or YUV reader is created.
             previewSurfaceTexture = surfaceTexture
             if (captureMode == CaptureMode.VIDEO) {
                 previewSurface = if (_state.value.videoConfig.effectiveInputMode == VideoInputMode.YUV) {
@@ -2902,8 +3395,9 @@ class Camera2Controller(private val context: Context) {
                 videoPreviewSurfaceSize = previewSize
             }
 
-            if (captureMode == CaptureMode.PHOTO) {
+            if (captureMode.isPhoto) {
                 val aspectRatio = state.value.aspectRatio
+                val ultraProfile = ultraHighResolutionAttempt?.profile
                 val effectivelyUseRaw = requestedRawCaptureEnabled && isRawSupported
                 val openCharacteristics = getCameraCharacteristicsCached(openCameraId)
                 var outputCameraIdForStreams = outputPhysicalCameraId ?: openCameraId
@@ -2912,7 +3406,7 @@ class Camera2Controller(private val context: Context) {
                 } else {
                     getCameraCharacteristicsCached(outputCameraIdForStreams)
                 }
-                var rawOutput = if (effectivelyUseRaw) {
+                var rawOutput = if (effectivelyUseRaw && ultraProfile == null) {
                     resolveRawCaptureOutput(outputCharacteristicsForStreams, outputPhysicalCameraId)
                 } else {
                     null
@@ -2921,7 +3415,9 @@ class Camera2Controller(private val context: Context) {
                         isP010Supported &&
                         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                         state.value.useP010
-                var captureFormat = if (rawOutput != null) {
+                var captureFormat = if (ultraProfile != null) {
+                    ultraProfile.rawFormat
+                } else if (rawOutput != null) {
                     rawOutput.format
                 } else if (wantsP010 && isOutputFormatAdvertised(outputCharacteristicsForStreams, ImageFormat.YCBCR_P010)) {
                     ImageFormat.YCBCR_P010
@@ -2943,11 +3439,12 @@ class Camera2Controller(private val context: Context) {
                     rawOutput = null
                     captureFormat = ImageFormat.YUV_420_888
                 }
-                previewSize = CameraUtils.getFixedPreviewSize(outputCharacteristicsForStreams, aspectRatio)
+                previewSize = ultraProfile?.previewSize
+                    ?: CameraUtils.getFixedPreviewSize(outputCharacteristicsForStreams, aspectRatio)
                 surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
-                previewSurface = createPreviewYuvReader(previewSize).surface
+                if (ultraProfile == null) previewSurface = createPreviewYuvReader(previewSize).surface
                 val highResolutionProfile = "$outputCameraIdForStreams:$captureFormat"
-                val captureSizeSelection = if (rawOutput != null) {
+                val captureSizeSelection = if (rawOutput != null || ultraProfile != null) {
                     null
                 } else {
                     CameraUtils.selectCaptureSize(
@@ -2957,7 +3454,7 @@ class Camera2Controller(private val context: Context) {
                         includeHighResolution = highResolutionProfile !in failedHighResolutionCaptureProfiles
                     )
                 }
-                val captureSize = rawOutput?.size ?: captureSizeSelection!!.size
+                val captureSize = ultraProfile?.captureSize ?: rawOutput?.size ?: captureSizeSelection!!.size
                 activeHighResolutionCaptureProfile =
                     highResolutionProfile.takeIf { captureSizeSelection?.isHighResolution == true }
                 captureSizeSelection?.let { selection ->
@@ -2979,6 +3476,7 @@ class Camera2Controller(private val context: Context) {
 
                 _state.value = _state.value.copy(
                     isP3Supported = isP3Supported,
+                    currentPreviewSize = previewSize,
                     currentCaptureSize = captureSize
                 )
 
@@ -2987,33 +3485,48 @@ class Camera2Controller(private val context: Context) {
 
                 PLog.d(
                     TAG,
-                    "拍照尺寸: ${captureSize.width}x${captureSize.height}, 预览尺寸: ${previewSize.width}x${previewSize.height}, 格式: ${
-                        when (captureFormat) {
-                            ImageFormat.RAW_SENSOR -> "RAW_SENSOR"
-                            ImageFormat.RAW10 -> "RAW10"
-                            ImageFormat.YCBCR_P010 -> "P010"
-                            else -> "YUV"
-                        }
-                    }, stream=$outputCameraIdForStreams, isP3Supported: $isP3Supported, imageReaderMaxImages: $readerMaxImages"
+                    "拍照尺寸: ${captureSize.width}x${captureSize.height}, 预览尺寸: ${previewSize.width}x${previewSize.height}, " +
+                        "格式: ${imageFormatToString(captureFormat)}, stream=$outputCameraIdForStreams, " +
+                        "isP3Supported: $isP3Supported, imageReaderMaxImages: $readerMaxImages"
                 )
-                imageReader = ImageReader.newInstance(
-                    captureSize.width,
-                    captureSize.height,
-                    captureFormat,
-                    readerMaxImages
-                ).apply {
-                    setOnImageAvailableListener({ reader ->
-                        try {
-                            while (canAcquireImage("Too many open images")) {
-                                val image = trackImage(reader.acquireNextImage()) ?: break
-                                processOrBufferImageForCaptureResult(image)
-                            }
-                        } catch (e: Exception) {
-                            PLog.e(TAG, "Error in onImageAvailable", e)
-                            photoCaptures.values.filter { it.reader === reader }.toList()
-                                .forEach { failPhotoCapture(it, "image acquisition failed") }
+                try {
+                    val captureReader = if (ultraProfile != null) {
+                        ImageReader.newInstance(
+                            captureSize.width, captureSize.height, captureFormat,
+                            MultiFrameConfig.MAX_ULTRA_HIGH_RESOLUTION_FRAME_COUNT, ultraProfile.rawUsage,
+                        )
+                    } else {
+                        ImageReader.newInstance(captureSize.width, captureSize.height, captureFormat, readerMaxImages)
+                    }
+                    imageReader = captureReader
+                    if (ultraProfile != null) {
+                        val rawReader = ImageReader.newInstance(
+                            previewSize.width, previewSize.height, ultraProfile.rawFormat,
+                            ULTRA_HIGH_RESOLUTION_PREVIEW_MAX_IMAGES, ultraProfile.previewRawUsage,
+                        )
+                        ultraHighResolutionPreviewReader = rawReader
+                        previewSurface = rawReader.surface
+                        attachPhotoImageListener(rawReader)
+                        ultraProfile.companionSize?.let { size ->
+                            val companion = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
+                            ultraHighResolutionCompanionReader = companion
+                            companion.setOnImageAvailableListener({ source ->
+                                if (source === ultraHighResolutionCompanionReader) source.acquireLatestImage()?.close()
+                            }, cameraHandler)
                         }
-                    }, cameraHandler)
+                    }
+                    attachPhotoImageListener(captureReader, ultraHighResolutionStill = ultraProfile != null)
+                } catch (error: RuntimeException) {
+                    val attempt = ultraHighResolutionAttempt ?: throw error
+                    // The readers are prepared before CameraManager.openCamera is called.
+                    // This failure precedes any device callback that could finish a close.
+                    PLog.w(TAG, "Unable to allocate Ultra HD readers", error)
+                    cameraDeviceLifecycle = CameraDeviceLifecycle.CLOSED
+                    if (retryUltraHighResolution(attempt, "reader allocation", openGeneration)) {
+                        clearCameraSessionState("Ultra HD reader allocation")
+                        return
+                    }
+                    throw error
                 }
 
             } else {
@@ -3038,6 +3551,7 @@ class Camera2Controller(private val context: Context) {
                     PLog.d(TAG, "Camera opened: ${camera.id}")
                     cameraDeviceLifecycle = CameraDeviceLifecycle.OPEN
                     cameraDevice = camera
+                    _photoCaptureCapabilities.value = targetPhotoCaptureCapabilities
                     if (restartCameraForRawCaptureOutputMismatch("camera opened")) {
                         return
                     }
@@ -3067,6 +3581,17 @@ class Camera2Controller(private val context: Context) {
                     if (openGeneration != cameraOpenGeneration) {
                         closeCameraDeviceAndAwait(camera, "stale camera error")
                         return
+                    }
+                    if (error == ERROR_CAMERA_DEVICE && camera === cameraDevice) {
+                        ultraHighResolutionAttempt?.let { attempt ->
+                            if (retryUltraHighResolution(
+                                    attempt, "camera device error", openGeneration,
+                                    notifyCaptureFailure = _state.value.isCapturing,
+                                    useYuvWhenExhausted = true,
+                                )
+                            ) return
+                        }
+                        if (restartWithYuvPreview("camera device error")) return
                     }
                     val errorMessage = when (error) {
                         ERROR_CAMERA_IN_USE ->
@@ -3129,14 +3654,37 @@ class Camera2Controller(private val context: Context) {
         _state.value = _state.value.copy(histogram = histogram)
     }
 
+    private fun attachPhotoImageListener(reader: ImageReader, ultraHighResolutionStill: Boolean = false) {
+        reader.setOnImageAvailableListener({ source ->
+            if (source !== imageReader && source !== ultraHighResolutionPreviewReader) return@setOnImageAvailableListener
+            try {
+                val sharedRaw = isRawCaptureReader(source) && !ultraHighResolutionStill
+                while ((!ultraHighResolutionStill || acquiredUltraHighResolutionStills.get() < source.maxImages) &&
+                    canAcquireImage("Too many open images")
+                ) {
+                    val image = trackImage(source.acquireNextImage(), ultraHighResolutionStill) ?: break
+                    if (sharedRaw) processSharedRawImage(source, image) else processOrBufferImageForCaptureResult(image)
+                }
+            } catch (error: Exception) {
+                PLog.e(TAG, "Error in onImageAvailable", error)
+                photoCaptures.values.filter { it.reader === source }.toList().forEach {
+                    failPhotoCapture(it, "image acquisition failed", retryUltra = true)
+                }
+            }
+        }, cameraHandler)
+    }
+
     fun calculateAutoMetering(totalWeight: Double, weightedSumLuminance: Double) {
         val handler = cameraHandler
         if (handler != null && Looper.myLooper() != handler.looper) {
             handler.post { calculateAutoMetering(totalWeight, weightedSumLuminance) }
             return
         }
+        if (captureSession == null || stillFlashCaptureState != null || activeMultiFrameTorchWarmupGeneration != 0L) {
+            return
+        }
         val currentState = _state.value
-        if (!currentState.isAutoExposure && (currentState.isIsoAuto || currentState.isShutterSpeedAuto)) {
+        if (!usesCameraAutoExposure(currentState) && (currentState.isIsoAuto || currentState.isShutterSpeedAuto)) {
 
             // --- 1. 计算亮度 ---
             val rawAvgLuminance = if (totalWeight > 0) weightedSumLuminance / totalWeight else 0.0
@@ -3147,11 +3695,12 @@ class Camera2Controller(private val context: Context) {
             // --- 2. 按自动调整的参数选择测光域 ---
             val currentShutter = currentState.shutterSpeed
             val clampedPreviewTime = currentShutter.coerceAtMost(getMaxPreviewExposureTime(currentState))
+            val aperturePriority = currentState.isIsoAuto && currentState.isShutterSpeedAuto
             // 手动快门、自动 ISO：以实际预览亮度为目标。超过预览快门上限后，
             // 不能用拍摄快门放大测光亮度，否则会持续降低 ISO，反而压暗取景器。
             // 手动 ISO、自动快门：仍需换算拍摄亮度，才能在预览曝光不再变化时
             // 求出正确的长曝光快门，而不是一直增加到传感器上限。
-            val exposureRatio = if (currentState.isShutterSpeedAuto) {
+            val exposureRatio = if (currentState.isShutterSpeedAuto && !aperturePriority) {
                 currentShutter.toDouble() / clampedPreviewTime.toDouble()
             } else {
                 1.0
@@ -3184,7 +3733,12 @@ class Camera2Controller(private val context: Context) {
             var newShutter = currentState.shutterSpeed
             var needsUpdate = false
 
-            if (currentState.isIsoAuto) {
+            if (aperturePriority) {
+                val (iso, shutter) = meterAperturePriority(currentState, clampedPreviewTime, correctionFactor)
+                newIso = iso
+                newShutter = shutter
+                needsUpdate = newIso != currentState.iso || newShutter != currentShutter
+            } else if (currentState.isIsoAuto) {
                 // 快门优先模式：快门固定，调 ISO
                 val calculatedIso = (currentState.iso * correctionFactor).toInt()
                 val range = currentState.getIsoRange()
@@ -3211,7 +3765,8 @@ class Camera2Controller(private val context: Context) {
             if (needsUpdate) {
                 PLog.d(
                     TAG,
-                    "SEMI_AUTO_METERING isoAuto=${currentState.isIsoAuto} " +
+                    "SEMI_AUTO_METERING aperture=${currentState.requestedPhysicalAperture} " +
+                        "isoAuto=${currentState.isIsoAuto} shutterAuto=${currentState.isShutterSpeedAuto} " +
                         "previewLuma=$rawAvgLuminance meteredLuma=$meteredLuminance " +
                         "exposureRatio=$exposureRatio evError=$evErrorStops " +
                         "previewShutterNs=$clampedPreviewTime " +
@@ -3221,32 +3776,46 @@ class Camera2Controller(private val context: Context) {
                 // 更新状态
                 _state.value = currentState.copy(iso = newIso, shutterSpeed = newShutter)
 
-                // 关键修复：检查相机和会话是否仍然有效
-                val device = cameraDevice
-                val session = captureSession
-                val builder = previewRequestBuilder
-
-                if (device == null || session == null || builder == null) {
-                    PLog.v(TAG, "calculateAutoMetering: camera not ready, skipping update")
-                    return
-                }
-
-                try {
-                    applyExposureSettings(builder, _state.value, false)
-                    session.setRepeatingRequest(
-                        builder.build(),
-                        previewCallback,
-                        cameraHandler
-                    )
-                } catch (e: CameraAccessException) {
-                    PLog.e(TAG, "Failed to update exposure: ${e.message}")
-                } catch (e: IllegalStateException) {
-                    PLog.w(TAG, "Failed to update exposure - camera closed: ${e.message}")
-                } catch (e: Exception) {
-                    PLog.e(TAG, "Failed to update exposure: ${e.message}")
+                previewRequestBuilder?.let { builder ->
+                    applyExposureSettings(builder, _state.value, isCapture = false)
+                    updatePreview()
                 }
             }
         }
+    }
+
+    private fun meterAperturePriority(
+        state: CameraState,
+        previewShutter: Long,
+        correctionFactor: Double,
+    ): Pair<Int, Long> {
+        val isoRange = state.getIsoRange()
+        val shutterRange = getAperturePriorityShutterRange(state)
+        val targetExposure = state.iso.toDouble() * previewShutter * correctionFactor
+
+        // Split the EV change between the automatic axes, then let the other axis
+        // absorb the remainder when a sensor or frame-rate limit is reached.
+        val balancedShutter = (previewShutter * correctionFactor.pow(0.5)).roundToLong()
+            .coerceIn(shutterRange.lower, shutterRange.upper)
+        val iso = (targetExposure / balancedShutter).roundToInt().coerceIn(isoRange.lower, isoRange.upper)
+        val shutter = (targetExposure / iso).roundToLong().coerceIn(shutterRange.lower, shutterRange.upper)
+        return iso to shutter
+    }
+
+    private fun getAperturePriorityShutterRange(state: CameraState): Range<Long> {
+        val range = state.getManualShutterSpeedRange()
+        val limit = if (state.captureMode == CaptureMode.VIDEO) {
+            1_000_000_000L / state.videoConfig.fps.fps
+        } else {
+            getMaxPreviewExposureTime(state)
+        }
+        return Range(range.lower, limit.coerceIn(range.lower, range.upper))
+    }
+
+    private fun CameraState.withAperturePriorityShutterLimit(): CameraState {
+        if (isApertureAuto || !isIsoAuto || !isShutterSpeedAuto || !supportsManualSensorExposure) return this
+        val shutter = getAperturePriorityShutterRange(this).clamp(shutterSpeed)
+        return if (shutter != shutterSpeed) copy(shutterSpeed = shutter) else this
     }
 
     /** Recreate the consumer when its format or size changes, including EIS+ transitions. */
@@ -3294,8 +3863,30 @@ class Camera2Controller(private val context: Context) {
         // createCaptureSession closes the previous session before onConfigured runs.
         // Stop exposing it while the replacement is being configured.
         invalidateCaptureSession(captureSession, "preview session replacement")
-        val captureMode = _state.value.captureMode
+        val sessionState = _state.value
+        val captureMode = sessionState.captureMode
         val reader = imageReader
+        val ultraAttempt = ultraHighResolutionAttempt
+        val companionSurface = ultraHighResolutionCompanionReader?.surface
+        sessionRawPreviewStream = requestedRawPreviewStream
+        rawPreviewReader = ultraHighResolutionPreviewReader ?: reader?.takeIf {
+            sessionState.isProfessionalMode && isRawCaptureReader(it) && sessionRawPreviewStream == RawPreviewStream.RAW
+        }
+            ?.takeIf {
+                val characteristics = activeOutputPhysicalCameraId
+                    ?.let { id -> getCameraCharacteristicsOrNull(id, "RAW preview capabilities") }
+                    ?: getActiveOpenCameraCharacteristics()
+                val supported = characteristics != null && supportsRawPreviewCfa(characteristics, sessionState)
+                if (!supported) PLog.w(TAG, "RAW preview unavailable for the configured CFA; using preview YUV")
+                supported
+            }
+        rawPreviewLensId = rawPreviewReader?.let { sessionState.currentCameraId }
+        rawPreviewBlackBorderCrop = rawPreviewReader?.let {
+            sessionState.getCurrentCameraInfo()
+                ?.takeIf { it.isVirtualIszLens && it.rawBlackBorderCrop.hasCrop }
+                ?.rawBlackBorderCrop
+        }
+        val useP3ColorSpace = shouldUseP3ColorSpace()
         val stabilizationInput = if (shouldUseAlgorithmicStabilization()) {
             previewYuvReader
         } else {
@@ -3321,14 +3912,24 @@ class Camera2Controller(private val context: Context) {
         PLog.i(
             TAG,
             "Creating repeating request: " +
-                "outputs=${if (captureMode == CaptureMode.VIDEO && videoSurface == null) 1 else 2}, input=${if (previewYuvReader != null) "YUV_420_888" else "OES"}, template=${if (templateType == CameraDevice.TEMPLATE_PREVIEW) "PREVIEW" else "RECORD"}, " +
+                "outputs=${1 + listOfNotNull(reader?.surface, videoSurface, companionSurface).size}, " +
+                "input=${rawPreviewReader?.imageFormat?.let(::imageFormatToString) ?: if (previewYuvReader != null) "YUV_420_888" else "OES"}, " +
+                "template=${if (templateType == CameraDevice.TEMPLATE_PREVIEW) "PREVIEW" else "RECORD"}, " +
                 "captureMode=$captureMode, enhancedStabilization=$useEnhancedStabilization"
         )
         var vendorSessionParametersApplied = false
 
         try {
             previewRequestBuilder = device.createCaptureRequest(templateType).apply {
-                addTarget(surface)
+                val selectedCameraId = _state.value.currentCameraId
+                val previousLensId = apertureCameraId.takeIf { apertureSelectedCameraId == selectedCameraId }
+                apertureSelectedCameraId = selectedCameraId
+                refreshLensApertureCapabilities(
+                    activeOutputPhysicalCameraId ?: previousLensId ?: activeOpenCameraId,
+                    this,
+                )
+                defaultPreviewAperture = get(CaptureRequest.LENS_APERTURE)
+                addPreviewTargets(this, surface, stabilizationInput != null)
                 videoSurface?.takeIf { _state.value.videoRecordingState.shouldAttachCameraInput() }
                     ?.let(::addTarget)
 
@@ -3346,7 +3947,7 @@ class Camera2Controller(private val context: Context) {
 
             val surfaces = mutableListOf(surface)
             videoSurface?.let(surfaces::add)
-            if (captureMode == CaptureMode.PHOTO) {
+            if (captureMode.isPhoto) {
                 val captureReader = reader ?: return
                 surfaces += captureReader.surface
             }
@@ -3424,12 +4025,20 @@ class Camera2Controller(private val context: Context) {
             )
             val outputConfigs = buildList {
                 add(createOutputConfiguration(surface))
+                companionSurface?.let { add(createOutputConfiguration(it)) }
                 reader?.surface?.let { captureSurface ->
-                    add(createOutputConfiguration(captureSurface))
+                    add(createOutputConfiguration(captureSurface).apply {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            ultraAttempt?.profile?.captureStreamUseCase?.let(::setStreamUseCase)
+                        }
+                    })
                 }
             }
+            val yuvEnginePreviewLensId = sessionState.currentCameraId.takeIf {
+                sessionState.isRawCaptureEnabled && surface === previewYuvReader?.surface
+            }
             val sessionConfig = SessionConfiguration(
-                SessionConfiguration.SESSION_REGULAR,
+                ultraAttempt?.variant?.operationMode ?: SessionConfiguration.SESSION_REGULAR,
                 outputConfigs,
                 Executor { handler.post(it) },
                 object : CameraCaptureSession.StateCallback() {
@@ -3443,7 +4052,9 @@ class Camera2Controller(private val context: Context) {
                             safeCloseCaptureSession(session, "stale preview session")
                             return
                         }
-                        onSessionConfigured(session, openGeneration, sessionGeneration, stabilizationInput)
+                        onSessionConfigured(
+                            session, openGeneration, sessionGeneration, stabilizationInput, yuvEnginePreviewLensId,
+                        )
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
@@ -3454,9 +4065,10 @@ class Camera2Controller(private val context: Context) {
                         PLog.e(
                             TAG,
                             "Session configuration failed: readerFormat=${imageFormatToString(readerFormat)}, " +
-                                    "sessionColorSpace=${if (shouldUseP3ColorSpace()) "DISPLAY_P3" else "DEFAULT"}"
+                                    "sessionColorSpace=${if (useP3ColorSpace) "DISPLAY_P3" else "DEFAULT"}"
                         )
                         safeCloseCaptureSession(session, "photo configure failure")
+                        if (ultraAttempt != null && retryUltraHighResolution(ultraAttempt, "configure failed", openGeneration)) return
                         if (vendorSessionParametersApplied &&
                             retryPreviewSessionWithoutVendorSessionParameters(
                                 reason = "photo configure failed",
@@ -3471,24 +4083,37 @@ class Camera2Controller(private val context: Context) {
                         if (retryPreviewSessionWithoutPhysicalOutput("photo configure failed", openGeneration)) {
                             return
                         }
+                        if (activeOutputPhysicalCameraId == null &&
+                            retryPhotoSessionAfterRawFailure("photo configure failed", openGeneration)
+                        ) {
+                            return
+                        }
                         handlePreviewSessionFailure("photo configure failed", openGeneration)
                     }
                 }
             )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                if (shouldUseP3ColorSpace()) {
+            if (ultraAttempt == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                if (useP3ColorSpace) {
                     sessionConfig.setColorSpace(ColorSpace.Named.DISPLAY_P3)
                 }
             }
-            vendorSessionParametersApplied = applyInitialSessionParameters(
-                sessionConfig = sessionConfig,
-                device = device,
-                templateType = templateType,
-                includeVendorSessionParameters = !forceWithoutVendorSessionParameters
-            ).usedVendorParameters
+            if (ultraAttempt != null) {
+                val builder = device.createCaptureRequest(ultraAttempt.profile.sessionTemplate)
+                ultraAttempt.profile.applySessionParameters(builder)
+                sessionConfig.setSessionParameters(builder.build())
+                PLog.i(TAG, "Ultra HD session: camera=${ultraAttempt.cameraId}, variant=${ultraAttempt.variant}")
+            } else {
+                vendorSessionParametersApplied = applyInitialSessionParameters(
+                    sessionConfig = sessionConfig,
+                    device = device,
+                    templateType = templateType,
+                    includeVendorSessionParameters = !forceWithoutVendorSessionParameters
+                ).usedVendorParameters
+            }
             device.createCaptureSession(sessionConfig)
         } catch (e: IllegalStateException) {
             PLog.w(TAG, "Failed to create preview session", e)
+            if (ultraAttempt != null && retryUltraHighResolution(ultraAttempt, "create session illegal state", openGeneration)) return
             if (vendorSessionParametersApplied &&
                 retryPreviewSessionWithoutVendorSessionParameters(
                     reason = "create session illegal state: ${e.message}",
@@ -3507,6 +4132,7 @@ class Camera2Controller(private val context: Context) {
             handlePreviewSessionFailure("create session illegal state", openGeneration, e)
         } catch (e: Exception) {
             PLog.w(TAG, "Failed to create preview session", e)
+            if (ultraAttempt != null && retryUltraHighResolution(ultraAttempt, "create session exception", openGeneration)) return
             if (vendorSessionParametersApplied &&
                 retryPreviewSessionWithoutVendorSessionParameters(
                     reason = "create session exception: ${e.message}",
@@ -3522,27 +4148,28 @@ class Camera2Controller(private val context: Context) {
             ) {
                 return
             }
+            if (e is IllegalArgumentException && activeOutputPhysicalCameraId == null &&
+                retryPhotoSessionAfterRawFailure("create session: ${e.message}", openGeneration)
+            ) {
+                return
+            }
             handlePreviewSessionFailure("create session exception", openGeneration, e)
         }
     }
 
     private fun submitCurrentStabilizationResult(
-        session: CameraCaptureSession,
         request: CaptureRequest,
         result: TotalCaptureResult,
+        cameraId: String,
+        physicalResult: CaptureResult?,
+        externalLens: ExternalLensStabilizationConfig,
     ) {
-        // Old sessions can finish requests after their replacement's onConfigured callback.
         // Check the configured input as well as mutable UI state: selecting EIS can precede
         // camera-thread reconfiguration, while the current session still runs OIS requests.
-        if (session !== captureSession || activeStabilizationInput == null ||
-            !shouldUseAlgorithmicStabilization()
-        ) {
+        if (activeStabilizationInput == null || !shouldUseAlgorithmicStabilization()) {
             return
         }
-        val physicalCameraId = activeOutputPhysicalCameraId
-            ?: result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
-        val timestampNs = physicalCameraId?.let { result.physicalCameraResults[it] }
-            ?.get(CaptureResult.SENSOR_TIMESTAMP)
+        val timestampNs = physicalResult?.get(CaptureResult.SENSOR_TIMESTAMP)
             ?: result.get(CaptureResult.SENSOR_TIMESTAMP)
             ?: return
         if (timestampNs <= 0L) return
@@ -3560,7 +4187,9 @@ class Camera2Controller(private val context: Context) {
         realtimeStabilizationCoordinator.submitCaptureResult(
             result = result,
             request = request,
-            outputPhysicalCameraId = activeOutputPhysicalCameraId,
+            cameraId = cameraId,
+            physicalResult = physicalResult,
+            externalLens = externalLens,
             captureRequestGeneration = previewSessionGeneration,
         )
     }
@@ -3688,7 +4317,7 @@ class Camera2Controller(private val context: Context) {
                 }
             }
 
-            state.captureMode == CaptureMode.PHOTO &&
+            state.captureMode.isPhoto &&
                 state.photoPreviewStabilizationEnabled -> {
                 PLog.e(TAG, "Disabling photo preview stabilization: $reason")
                 _state.value = state.copy(photoPreviewStabilizationEnabled = false)
@@ -3746,6 +4375,50 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
+    private fun retryUltraHighResolution(
+        attempt: UltraHighResolutionAttempt,
+        reason: String,
+        openGeneration: Long,
+        notifyCaptureFailure: Boolean = false,
+        useYuvWhenExhausted: Boolean = false,
+    ): Boolean {
+        val current = _state.value
+        if (openGeneration != cameraOpenGeneration || ultraHighResolutionAttempt !== attempt ||
+            current.currentCameraId != attempt.cameraId || current.captureMode != CaptureMode.PHOTO
+        ) return false
+        val texture = previewSurfaceTexture ?: return false
+        val handler = cameraHandler ?: return false
+        val failed = failedUltraHighResolutionVariants.getOrPut(attempt.cameraId) { mutableSetOf() }
+        if (attempt.variant in failed) return true
+        if (!current.ultraHighResolutionEnabled) return false
+        failed.add(attempt.variant)
+        val exhausted = attempt.profile.variants.all { it in failed }
+        PLog.w(TAG, "Ultra HD variant failed: camera=${attempt.cameraId}, ${attempt.variant}, reason=$reason, exhausted=$exhausted")
+        _state.update {
+            if (it.currentCameraId != attempt.cameraId || it.captureMode != CaptureMode.PHOTO ||
+                !it.ultraHighResolutionEnabled
+            ) it else it.copy(
+                ultraHighResolutionSupported = !exhausted,
+                ultraHighResolutionEnabled = !exhausted,
+                isPreviewActive = false,
+                previewFirstFrameTimestampNs = null,
+            )
+        }
+        return handler.post {
+            val state = _state.value
+            if (openGeneration == cameraOpenGeneration && state.currentCameraId == attempt.cameraId &&
+                state.captureMode == CaptureMode.PHOTO
+            ) {
+                if (exhausted || notifyCaptureFailure) onUltraHighResolutionFailure?.invoke(exhausted)
+                if (exhausted && useYuvWhenExhausted) {
+                    reopenWithoutRawPreview(texture)
+                } else {
+                    openCamera(texture)
+                }
+            }
+        }
+    }
+
     private fun retryPreviewSessionWithoutPhysicalOutput(
         reason: String,
         openGeneration: Long
@@ -3779,8 +4452,30 @@ class Camera2Controller(private val context: Context) {
                     "reason=$reason"
         )
         activeOutputPhysicalCameraId = null
+        switchWhiteBalanceOutput(getActiveOpenCameraId())
         createPreviewSession(openGeneration = openGeneration)
         return true
+    }
+
+    private fun retryPhotoSessionAfterRawFailure(
+        reason: String,
+        openGeneration: Long,
+    ): Boolean {
+        val reader = imageReader?.takeIf(::isRawCaptureReader) ?: return false
+        val currentFormat = reader.imageFormat
+        val physicalId = activeOutputPhysicalCameraId
+        val cameraId = (physicalId ?: activeOpenCameraId).takeIf(String::isNotEmpty) ?: return false
+        val surfaceTexture = previewSurfaceTexture ?: return false
+        val handler = cameraHandler ?: return false
+        if (physicalId != null) {
+            rememberPhysicalOutputProfileFailure(physicalId, currentFormat, reason)
+        } else if (!failedLogicalRawOutputProfiles.add(cameraId to currentFormat)) {
+            return false
+        }
+        PLog.w(TAG, "Trying another RAW output: camera=$cameraId, format=${imageFormatToString(currentFormat)}, reason=$reason")
+        return handler.post {
+            if (openGeneration == cameraOpenGeneration) openCamera(surfaceTexture)
+        }
     }
 
     private fun createOutputConfiguration(
@@ -3916,10 +4611,11 @@ class Camera2Controller(private val context: Context) {
         readerFormat: Int = imageReader?.imageFormat ?: NO_IMAGE_READER_FORMAT
     ): PhysicalOutputFailureKey? {
         val openCameraId = activeOpenCameraId.takeIf { it.isNotEmpty() } ?: return null
+        val captureMode = _state.value.captureMode
         return PhysicalOutputFailureKey(
             openCameraId = openCameraId,
             physicalCameraId = physicalCameraId,
-            captureMode = _state.value.captureMode,
+            captureMode = if (captureMode.isPhoto) CaptureMode.PHOTO else captureMode,
             readerFormat = readerFormat
         )
     }
@@ -3955,7 +4651,7 @@ class Camera2Controller(private val context: Context) {
         if (selectedPhysicalCameraId != key.physicalCameraId) return
 
         when (key.readerFormat) {
-            ImageFormat.RAW_SENSOR, ImageFormat.RAW10 -> {
+            ImageFormat.RAW_SENSOR, ImageFormat.RAW10, ImageFormat.RAW12 -> {
                 isRawSupported = getCameraCharacteristicsOrNull(key.physicalCameraId, "RAW output support")
                     ?.let { resolveRawCaptureOutput(it, key.physicalCameraId) } != null
                 _state.value = _state.value.copy(isRawSupported = isRawSupported)
@@ -3982,8 +4678,12 @@ class Camera2Controller(private val context: Context) {
     private fun resolveRawCaptureOutput(
         characteristics: CameraCharacteristics,
         physicalCameraId: String?,
-    ): CameraUtils.RawCaptureOutput? = CameraUtils.getRawCaptureOutput(characteristics) { format ->
-        physicalCameraId == null || !isPhysicalOutputProfileFailed(physicalCameraId, format)
+    ): CameraUtils.RawCaptureOutput? = CameraUtils.getRawCaptureOutput(characteristics, requestedRawCaptureFormat) { format ->
+        if (physicalCameraId != null) {
+            !isPhysicalOutputProfileFailed(physicalCameraId, format)
+        } else {
+            (activeOpenCameraId to format) !in failedLogicalRawOutputProfiles
+        }
     }
 
     private fun onSessionConfigured(
@@ -3991,6 +4691,7 @@ class Camera2Controller(private val context: Context) {
         openGeneration: Long,
         sessionGeneration: Long,
         stabilizationInput: StabilizationImageReader?,
+        yuvEnginePreviewLensId: String? = null,
     ) {
         if (openGeneration != cameraOpenGeneration || sessionGeneration != previewSessionGeneration) {
             PLog.w(TAG, "Ignoring stale configured session")
@@ -3998,6 +4699,7 @@ class Camera2Controller(private val context: Context) {
             return
         }
         captureSession = session
+        if (reconfigureRawPreviewStreamIfNeeded()) return
         activeStabilizationInput = stabilizationInput
         stabilizationInputFirstTimestampNs = 0L
         _state.update { it.copy(previewFirstFrameTimestampNs = null) }
@@ -4009,8 +4711,13 @@ class Camera2Controller(private val context: Context) {
             // 开始预览
             // 关键修复: 不再动态添加 surface，因为已经在创建 builder 时添加了
             previewRequestBuilder?.let { builder ->
-                session.setRepeatingRequest(builder.build(), previewCallback, cameraHandler)
+                applyPhysicalApertureSettings(builder, _state.value)
+                startPreviewRepeatingRequest(session, builder)
+                _yuvEnginePreviewSession.value = yuvEnginePreviewLensId
+                    ?.takeUnless { previewRawChannel.isActive }
+                    ?.let(::YuvEnginePreviewSession)
             }
+            if (rawPreviewReader != null) watchRawPreview(session, sessionGeneration)
             if (shouldUseAlgorithmicStabilization()) {
                 scheduleEnhancedStabilizationInputWatchdog(sessionGeneration)
             }
@@ -4026,15 +4733,186 @@ class Camera2Controller(private val context: Context) {
             PLog.d(TAG, "Preview started")
 
         } catch (e: CameraAccessException) {
+            if (recoverRawPreview("start RAW repeating: ${e.message}")) return
             PLog.e(TAG, "Failed to start preview")
             handlePreviewSessionFailure("start preview camera access", openGeneration, e)
         } catch (e: IllegalStateException) {
+            if (recoverRawPreview("start RAW repeating: ${e.message}")) return
             PLog.e(TAG, "Failed to start preview - illegal state")
             handlePreviewSessionFailure("start preview illegal state", openGeneration, e)
         } catch (e: IllegalArgumentException) {
+            if (recoverRawPreview("start RAW repeating: ${e.message}")) return
             PLog.e(TAG, "Failed to start preview - unconfigured surface")
             handlePreviewSessionFailure("start preview unconfigured surface", openGeneration, e)
         }
+    }
+
+    private fun startPreviewRepeatingRequest(
+        session: CameraCaptureSession,
+        builder: CaptureRequest.Builder,
+    ) {
+        submitRegularPreviewRequest(session, builder)
+        val rawActive = rawPreviewReader != null
+        if (rawActive) previewRawChannel.startMonitoring(previewSessionGeneration)
+        previewRawChannel.isActive = rawActive
+    }
+
+    private fun submitRegularPreviewRequest(session: CameraCaptureSession, builder: CaptureRequest.Builder) {
+        clearUnavailableMeteringPoint()
+        refreshUnavailableEyeMetering()
+        val request = buildRawMeteredRequest(builder)
+        session.setRepeatingRequest(request, previewCallback, cameraHandler)
+        if (rawPreviewReader != null) {
+            rawZslRepeatingRequest = request
+            rawZslCameraId = null
+            pendingRawPreviewFailures.clear()
+            clearRawZslFrames()
+        }
+    }
+
+    private fun buildRawMeteredRequest(
+        builder: CaptureRequest.Builder,
+        operation: Any? = null,
+        metering: RawMeteringRequest? = currentRawMeteringRequest(),
+    ): CaptureRequest {
+        builder.setTag(metering?.let { RawMeteredRequestTag(it, operation) } ?: operation)
+        return builder.build()
+    }
+
+    private fun currentRawMeteringRequest(): RawMeteringRequest? {
+        val metering = previewRawMeteringRequest ?: return null
+        val eyeMapping = currentEyeMeteringRequest()?.mapping ?: return metering
+        val active = eyeMapping.activeArray
+        val eyeCenter = (eyeMapping.centerX - active.left).toFloat() / active.width to
+            (eyeMapping.centerY - active.top).toFloat() / active.height
+        return metering.copy(eyeFocusActive = true, eyeCenter = eyeCenter)
+    }
+
+    private fun currentEyeMeteringRequest(): PreviewEyeMeteringRequest? {
+        val request = previewEyeMeteringRequest ?: return null
+        if (!isEyeTargetRecentlySeen() && !isCaptureFocusFrozen) return null
+        return request.takeIf {
+            request.builder === previewRequestBuilder &&
+                request.scalerCrop == request.builder.get(CaptureRequest.SCALER_CROP_REGION) &&
+                request.zoomRatio == request.builder.get(CaptureRequest.CONTROL_ZOOM_RATIO)
+        }
+    }
+
+    private fun refreshUnavailableEyeMetering() {
+        if (previewRawMeteringRequest?.target == RawMeteringTarget.EYE && currentEyeMeteringRequest() == null) {
+            applyMeteringRegions()
+        }
+    }
+
+    private fun isRawPreviewInterruptedByCapture(): Boolean =
+        _state.value.isCapturing || photoCaptures.isNotEmpty() || previewModifiedForCapture
+
+    private fun watchRawPreview(session: CameraCaptureSession, generation: Long) {
+        val handler = cameraHandler ?: return
+        var checkSinceMs = SystemClock.uptimeMillis()
+        var firstInputAtMs = -1L
+        val watchdog = object : Runnable {
+            override fun run() {
+                if (session !== captureSession || generation != previewSessionGeneration ||
+                    rawPreviewReader == null || rawPreviewLensId != _state.value.currentCameraId
+                ) return
+
+                val now = SystemClock.uptimeMillis()
+                if (isRawPreviewInterruptedByCapture()) {
+                    checkSinceMs = now
+                    firstInputAtMs = -1L
+                } else if (pendingRawPreviewFallback == null) {
+                    val inputAtMs = lastPublishedRawPreviewAtMs
+                    val progress = previewRawChannel.renderProgress
+                    if (progress == null && inputAtMs >= 0) {
+                        // A hidden RAW ZSL stream has passed the startup check. It has no viewfinder output to monitor.
+                        rawPreviewWatchdog = null
+                        return
+                    }
+                    val renderedAtMs = progress?.lastRenderedAtMs ?: -1L
+                    val reconfiguredAtMs = progress?.reconfiguredAtMs ?: -1L
+                    val renderFailure = progress?.failure
+                    if (inputAtMs >= 0 && firstInputAtMs < 0) firstInputAtMs = maxOf(inputAtMs, checkSinceMs)
+                    // A new adaptive mode or an EGL context rebuild may compile its programs on the next draw.
+                    val renderWarmingUp = renderedAtMs < 0 || reconfiguredAtMs >= 0
+                    val renderTimeoutMs =
+                        if (renderWarmingUp) RAW_PREVIEW_FIRST_RENDER_TIMEOUT_MS else RAW_PREVIEW_STALL_TIMEOUT_MS
+                    val renderWaitSinceMs = maxOf(maxOf(renderedAtMs, reconfiguredAtMs, firstInputAtMs), checkSinceMs)
+                    val reason = when {
+                        renderFailure != null -> "render failed: $renderFailure"
+                        inputAtMs < 0 && now - checkSinceMs >= RAW_PREVIEW_FIRST_IMAGE_TIMEOUT_MS ->
+                            "no matching RAW buffer"
+                        progress == null -> null
+                        renderedAtMs >= 0 && now - maxOf(inputAtMs, checkSinceMs) >= RAW_PREVIEW_STALL_TIMEOUT_MS ->
+                            "RAW buffer delivery stalled"
+                        firstInputAtMs >= 0 && now - renderWaitSinceMs >= renderTimeoutMs ->
+                            if (renderWarmingUp) "no rendered RAW frame after renderer startup" else "RAW rendering stalled"
+                        else -> null
+                    }
+                    if (reason != null) fallbackFromRawPreview(reason)
+                }
+                if (rawPreviewWatchdog === this) handler.postDelayed(this, RAW_PREVIEW_WATCHDOG_INTERVAL_MS)
+            }
+        }
+        rawPreviewWatchdog = watchdog
+        handler.postDelayed(watchdog, RAW_PREVIEW_WATCHDOG_INTERVAL_MS)
+    }
+
+    private fun fallbackFromRawPreview(reason: String, shouldFallback: () -> Boolean = { true }) {
+        val handler = cameraHandler ?: return
+        val session = captureSession ?: return
+        if (rawPreviewReader == null || pendingRawPreviewFallback != null) return
+        val generation = previewSessionGeneration
+        val attempt = object : Runnable {
+            override fun run() {
+                if (session !== captureSession || generation != previewSessionGeneration ||
+                    rawPreviewLensId != _state.value.currentCameraId || !shouldFallback()
+                ) {
+                    pendingRawPreviewFallback = null
+                    return
+                }
+                if (isRawPreviewInterruptedByCapture()) {
+                    handler.postDelayed(this, RAW_PREVIEW_FALLBACK_RETRY_MS)
+                    return
+                }
+                pendingRawPreviewFallback = null
+                recoverRawPreview(reason)
+            }
+        }
+        pendingRawPreviewFallback = attempt
+        attempt.run()
+    }
+
+    private fun recoverRawPreview(reason: String): Boolean {
+        val attempt = ultraHighResolutionAttempt
+        return if (attempt != null) {
+            retryUltraHighResolution(attempt, reason, cameraOpenGeneration, useYuvWhenExhausted = true)
+        } else {
+            restartWithYuvPreview(reason)
+        }
+    }
+
+    private fun restartWithYuvPreview(reason: String): Boolean {
+        val reader = rawPreviewReader ?: return false
+        val texture = previewSurfaceTexture ?: return false
+        val state = _state.value
+        if (!state.isProfessionalMode || !state.captureMode.isPhoto ||
+            rawPreviewLensId != state.currentCameraId || ultraHighResolutionAttempt != null ||
+            isRawPreviewInterruptedByCapture()
+        ) return false
+        PLog.w(TAG, "RAW preview unavailable ($reason); reopening in YUV: lens=${state.currentCameraId}, " +
+            "format=${imageFormatToString(reader.imageFormat)}, session=$previewSessionGeneration")
+        reopenWithoutRawPreview(texture)
+        return true
+    }
+
+    private fun reopenWithoutRawPreview(texture: SurfaceTexture) {
+        val wasRaw = requestedRawPreviewStream == RawPreviewStream.RAW
+        requestedRawPreviewStream = RawPreviewStream.YUV
+        // A session-only replacement can reuse a stalled HAL stream. Reopen the device
+        // with no RAW target in the repeating request and keep the still output configured.
+        openCamera(texture, preserveVideoRecording = false)
+        if (wasRaw) onRawPreviewFallback?.invoke()
     }
 
     private fun imageFormatToString(format: Int): String {
@@ -4042,6 +4920,7 @@ class Camera2Controller(private val context: Context) {
             NO_IMAGE_READER_FORMAT -> "NO_IMAGE_READER"
             ImageFormat.RAW_SENSOR -> "RAW_SENSOR"
             ImageFormat.RAW10 -> "RAW10"
+            ImageFormat.RAW12 -> "RAW12"
             ImageFormat.PRIVATE -> "PRIVATE"
             ImageFormat.YCBCR_P010 -> "YCBCR_P010"
             ImageFormat.YUV_420_888 -> "YUV_420_888"
@@ -4051,40 +4930,48 @@ class Camera2Controller(private val context: Context) {
     }
 
     private fun isRawCaptureReader(reader: ImageReader?): Boolean {
-        return reader?.imageFormat == ImageFormat.RAW_SENSOR || reader?.imageFormat == ImageFormat.RAW10
+        return when (reader?.imageFormat) {
+            ImageFormat.RAW_SENSOR, ImageFormat.RAW10, ImageFormat.RAW12 -> true
+            else -> false
+        }
     }
 
     /**
-     * RAW is an ImageReader/session-level choice. If the desired state changes after an
-     * ImageReader has already been created, changing [CameraState.useRaw] alone leaves the
-     * active capture output in the old format.
+     * The RAW format is fixed when the ImageReader is created. Reopen with the resolved
+     * output after any capture in progress has finished.
      *
      * This check also runs from CameraDevice.onOpened so a preference restored while the
      * initial camera open is in flight is applied before the first preview session starts.
      */
     private fun restartCameraForRawCaptureOutputMismatch(reason: String): Boolean {
         val currentState = _state.value
-        if (currentState.captureMode != CaptureMode.PHOTO) return false
+        if (!currentState.captureMode.isPhoto || cameraDevice == null) return false
 
         val currentReader = imageReader ?: return false
-        val expectsRawOutput = requestedRawCaptureEnabled && isRawSupported
-        val hasRawOutput = isRawCaptureReader(currentReader)
-        if (expectsRawOutput == hasRawOutput) return false
+        val currentFormat = currentReader.takeIf(::isRawCaptureReader)?.imageFormat
+        val expectedFormat = ultraHighResolutionAttempt?.profile?.rawFormat ?: if (requestedRawCaptureEnabled && isRawSupported) {
+            val physicalId = activeOutputPhysicalCameraId
+            val characteristics = if (physicalId == null) getActiveOpenCameraCharacteristics()
+                else getCameraCharacteristicsOrNull(physicalId, "RAW capture output update")
+            if (characteristics == null) return false
+            resolveRawCaptureOutput(characteristics, physicalId)?.format
+        } else null
+        if (expectedFormat == currentFormat) return false
 
         val surfaceTexture = previewSurfaceTexture ?: return false
-        if (cameraDevice == null) {
-            PLog.d(
-                TAG,
-                "RAW capture output update is waiting for camera open: " +
-                        "reason=$reason, expectedRaw=$expectsRawOutput, actualRaw=$hasRawOutput"
-            )
+        if (currentState.isCapturing || photoCaptures.isNotEmpty()) {
+            cameraHandler?.let { handler ->
+                handler.removeCallbacks(applyRawCaptureOutput)
+                handler.postDelayed(applyRawCaptureOutput, RAW_CAPTURE_OUTPUT_RETRY_MS)
+            }
             return false
         }
 
         PLog.i(
             TAG,
             "Restarting camera for RAW capture output update: " +
-                    "reason=$reason, expectedRaw=$expectsRawOutput, actualRaw=$hasRawOutput"
+                    "reason=$reason, current=${imageFormatToString(currentReader.imageFormat)}, " +
+                    "requested=$requestedRawCaptureFormat, expectedRaw=${expectedFormat?.let(::imageFormatToString)}"
         )
         openCamera(surfaceTexture)
         return true
@@ -4152,7 +5039,7 @@ class Camera2Controller(private val context: Context) {
         applyFlashSettings(builder, currentState, isCapture, useStillFlashTrigger)
 
         // 4. 变焦设置
-        applyZoomSettings(builder, currentState, isCapture)
+        applyZoomSettings(builder, currentState)
 
         // 5. 对焦设置
         applyFocusSettings(builder, currentState)
@@ -4188,8 +5075,14 @@ class Camera2Controller(private val context: Context) {
         if (disableZslForHdrCapture) {
             setZslDisabledIfSupported(builder)
         }
-        applyVendorCaptureSettings(builder, isCapture)
-        applyCustomVendorCaptureRequestKeys(builder, isCapture)
+        val ultraProfile = ultraHighResolutionAttempt?.profile
+        if (ultraProfile == null) {
+            applyVendorCaptureSettings(builder, isCapture)
+            applyCustomVendorCaptureRequestKeys(builder, isCapture)
+        } else if (!isCapture) {
+            ultraProfile.applyPreviewParameters(builder)
+        }
+        applyPhysicalApertureSettings(builder, currentState)
         if (!isCapture) {
             // Preview NR is a pipeline constraint, including custom request keys and RAW preview.
             applyNoiseReductionSettings(builder, currentState, isCapture = false)
@@ -4207,6 +5100,85 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
+    private fun refreshLensApertureCapabilities(cameraId: String, builder: CaptureRequest.Builder) {
+        val characteristics = getCameraCharacteristicsOrNull(cameraId, "lens aperture")
+        val logicalCharacteristics = getActiveOpenCameraCharacteristics()
+            ?.takeIf { cameraId != activeOpenCameraId && cameraId in it.physicalCameraIds }
+        val supportsStandardControl = supportsManualSensorExposure &&
+            isCaptureRequestKeyAvailable(CaptureRequest.LENS_APERTURE.name)
+        val capabilities = LensApertureControl.readCapabilities(
+            activeOpenCameraId, characteristics, logicalCharacteristics, builder, supportsStandardControl,
+        )
+        val sameLens = apertureCameraId == cameraId
+        lensAperture = capabilities
+        apertureCameraId = cameraId
+        val control = capabilities.control
+        val apertures = control?.apertures.orEmpty()
+        _state.update {
+            if (it.currentCameraId != apertureSelectedCameraId) return@update it
+            it.copy(
+                physicalAperture = it.physicalAperture.takeIf { sameLens } ?: capabilities.fixedAperture,
+                availableApertures = apertures,
+                requestedPhysicalAperture = requestedAperturesByCamera[cameraId]?.takeIf { it in apertures },
+            ).withAperturePriorityShutterLimit()
+        }
+        if (!sameLens) {
+            PLog.d(TAG, "Aperture capabilities: camera=$cameraId, fixed=${capabilities.fixedAperture}, " +
+                "available=$apertures, requiresManualExposure=${control?.requiresManualExposure}")
+        }
+    }
+
+    private fun updatePhysicalApertureFromResult(result: TotalCaptureResult) {
+        val outputPhysicalId = activeOutputPhysicalCameraId
+        val logicalPhysicalId = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+        val physicalId = outputPhysicalId ?: logicalPhysicalId
+        val cameraId = physicalId ?: apertureCameraId ?: activeOpenCameraId
+        val builder = previewRequestBuilder ?: return
+        val lensChanged = cameraId != apertureCameraId
+        val previousControl = lensAperture.control?.takeIf {
+            lensChanged && (!it.requiresManualExposure || !_state.value.isApertureAuto)
+        }
+        if (lensChanged) {
+            refreshLensApertureCapabilities(cameraId, builder)
+        }
+
+        val logicalAperture = result.readPhysicalAperture(cameraId)
+        val actualAperture = if (outputPhysicalId == null && logicalAperture != null) {
+            logicalAperture
+        } else {
+            physicalId?.let { result.physicalCameraResults[it]?.readPhysicalAperture(it) }
+                ?: logicalAperture.takeIf {
+                    logicalPhysicalId == outputPhysicalId ||
+                        (logicalPhysicalId == null && lensAperture.fixedAperture == null)
+                }
+        }
+        val state = _state.value
+        if (actualAperture != null && actualAperture != state.physicalAperture) {
+            _state.update {
+                if (it.currentCameraId == apertureSelectedCameraId) {
+                    it.copy(physicalAperture = actualAperture)
+                } else it
+            }
+        }
+
+        val hasApertureRequest = !state.isApertureAuto || lensAperture.control?.requiresManualExposure == false
+        if (lensChanged && (previousControl != null || hasApertureRequest)) {
+            previousControl?.clearFrom(builder, defaultPreviewAperture)
+            if (previousControl != null) applyCustomVendorCaptureRequestKeys(builder, isCapture = false)
+            updatePreviewExposureAndFlash()
+        }
+    }
+
+    private fun applyPhysicalApertureSettings(builder: CaptureRequest.Builder, state: CameraState) {
+        if (state.currentCameraId != apertureSelectedCameraId) return
+        val control = lensAperture.control ?: return
+        val aperture = state.requestedPhysicalAperture?.takeIf { it in control.apertures }
+        if (control.requiresManualExposure &&
+            builder.get(CaptureRequest.CONTROL_AE_MODE) != CaptureRequest.CONTROL_AE_MODE_OFF
+        ) return
+        control.applyTo(builder, aperture)
+    }
+
     private fun forcedVendorSessionParameterValues(state: CameraState): Map<VendorCaptureKey, Int> {
         val lensId = state.currentCameraId
         val settings = state.vendorCaptureSettingsByLens.settingsFor(lensId)
@@ -4218,10 +5190,19 @@ class Camera2Controller(private val context: Context) {
     }
 
     private fun customVendorSessionParameterKeys(state: CameraState): List<CustomVendorKey> {
-        return state.customVendorKeySettings.keysFor(
-            cameraId = state.currentCameraId,
-            target = CustomVendorKeyTarget.SESSION_PARAMETER
-        )
+        return customVendorKeysFor(state, CustomVendorKeyTarget.SESSION_PARAMETER)
+    }
+
+    private fun customVendorKeysFor(state: CameraState, target: CustomVendorKeyTarget): List<CustomVendorKey> {
+        val keys = state.customVendorKeySettings.keysFor(cameraId = state.currentCameraId, target = target)
+        val modeKeys = if (state.captureMode == CaptureMode.PORTRAIT) {
+            keys.filterNot { key ->
+                key.keyName == CaptureRequest.EDGE_MODE.name || key.keyName == CaptureRequest.NOISE_REDUCTION_MODE.name
+            }
+        } else keys
+        return if (Xiaomi17UltraOpticalZoom.supports(state.getCurrentCameraInfo())) {
+            modeKeys.filterNot { Xiaomi17UltraOpticalZoom.ownsTag(it.keyName) }
+        } else modeKeys
     }
 
     private fun applyVendorCaptureSettings(builder: CaptureRequest.Builder, isCapture: Boolean) {
@@ -4275,10 +5256,7 @@ class Camera2Controller(private val context: Context) {
     ) {
         val state = _state.value
         val lensId = state.currentCameraId
-        val keys = state.customVendorKeySettings.keysFor(
-            cameraId = lensId,
-            target = CustomVendorKeyTarget.CAPTURE_REQUEST
-        )
+        val keys = customVendorKeysFor(state, CustomVendorKeyTarget.CAPTURE_REQUEST)
         applyCustomVendorKeys(
             builder = builder,
             lensId = lensId,
@@ -4364,129 +5342,165 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
-    private fun loadAwbColorTemperatureRange(characteristics: CameraCharacteristics): Range<Int>? {
-        return if (Build.VERSION.SDK_INT >= 36) {
-            characteristics.readMetadataOrNull(CameraCharacteristics.COLOR_CORRECTION_COLOR_TEMPERATURE_RANGE)
-        } else {
-            null
+    private fun loadCctWhiteBalanceRange(characteristics: CameraCharacteristics): Range<Int>? {
+        if (Build.VERSION.SDK_INT < 36 ||
+            CameraMetadata.COLOR_CORRECTION_MODE_CCT !in availableColorCorrectionModes ||
+            CameraMetadata.CONTROL_AWB_MODE_OFF !in availableAwbModes ||
+            !isCaptureRequestKeyAvailable(CaptureRequest.COLOR_CORRECTION_COLOR_TEMPERATURE.name) ||
+            !isCaptureRequestKeyAvailable(CaptureRequest.COLOR_CORRECTION_COLOR_TINT.name)
+        ) return null
+
+        val advertised = characteristics.readMetadataOrNull(
+            CameraCharacteristics.COLOR_CORRECTION_COLOR_TEMPERATURE_RANGE
+        ) ?: return null
+        val lower = maxOf(advertised.lower, calibratedWhiteBalanceRange.lower)
+        val upper = minOf(advertised.upper, calibratedWhiteBalanceRange.upper)
+        return if (lower < upper) Range(lower, upper) else null
+    }
+
+    private fun usesSensorCalibratedWhiteBalance(): Boolean {
+        return whiteBalanceCalibration != null &&
+            isManualPostProcessingSupported &&
+            CameraMetadata.CONTROL_AWB_MODE_OFF in availableAwbModes &&
+            CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX in availableColorCorrectionModes &&
+            isCaptureRequestKeyAvailable(CaptureRequest.COLOR_CORRECTION_MODE.name) &&
+            isCaptureRequestKeyAvailable(CaptureRequest.COLOR_CORRECTION_GAINS.name) &&
+            isCaptureRequestKeyAvailable(CaptureRequest.COLOR_CORRECTION_TRANSFORM.name)
+    }
+
+    private fun canAdjustManualWhiteBalance(): Boolean =
+        latestAutoWhiteBalanceReference != null || cctWhiteBalanceRange != null
+
+    private fun whiteBalanceTemperatureRange(useMatrix: Boolean): Range<Int> =
+        if (useMatrix) calibratedWhiteBalanceRange else cctWhiteBalanceRange ?: calibratedWhiteBalanceRange
+
+    private fun configureWhiteBalanceOutput(
+        cameraId: String,
+        characteristics: CameraCharacteristics?,
+        preserveManualTemperature: Boolean = false,
+    ) {
+        val state = _state.value
+        pendingRetainedAwbTemperature = if (preserveManualTemperature) {
+            pendingRetainedAwbTemperature ?: state.awbTemperature.takeIf {
+                state.awbMode == CameraMetadata.CONTROL_AWB_MODE_OFF
+            }
+        } else null
+        whiteBalanceCameraId = cameraId
+        whiteBalanceCalibration = characteristics?.let(CameraWhiteBalanceCalibration::fromCharacteristics)
+        latestAutoWhiteBalanceReference = null
+        val range = whiteBalanceTemperatureRange(useMatrix = false)
+        _state.update {
+            it.copy(
+                awbMode = it.awbMode.takeIf {
+                    it != CameraMetadata.CONTROL_AWB_MODE_OFF && it in availableAwbModes
+                } ?: CameraMetadata.CONTROL_AWB_MODE_AUTO,
+                manualWhiteBalanceMatrix = null,
+                actualAwbTemperature = null,
+                actualAwbTint = null,
+                actualAwbGains = null,
+                supportsCctWhiteBalance = cctWhiteBalanceRange != null,
+                canAdjustWhiteBalance = canAdjustManualWhiteBalance(),
+                awbTemperatureMin = range.lower,
+                awbTemperatureMax = range.upper,
+            )
         }
-    }
-
-    private fun resolveAwbTemperatureRange(): Range<Int> {
-        return Range(AWB_TEMPERATURE_MIN, AWB_TEMPERATURE_MAX)
-    }
-
-    private fun coerceCctAwbTemperature(kelvin: Int): Int {
-        val advertisedRange = awbColorTemperatureRange ?: return kelvin
-        return kelvin.coerceIn(advertisedRange.lower, advertisedRange.upper)
-    }
-
-    private fun supportsCctWhiteBalance(): Boolean {
-        if (Build.VERSION.SDK_INT < 36) return false
-        if (!availableColorCorrectionModes.contains(CameraMetadata.COLOR_CORRECTION_MODE_CCT)) return false
-        if (!availableAwbModes.contains(CameraMetadata.CONTROL_AWB_MODE_OFF)) return false
-        if (awbColorTemperatureRange == null) return false
-        return isCaptureRequestKeyAvailable(CaptureRequest.COLOR_CORRECTION_COLOR_TEMPERATURE.name) &&
-                isCaptureRequestKeyAvailable(CaptureRequest.COLOR_CORRECTION_COLOR_TINT.name)
-    }
-
-    private fun supportsManualMatrixWhiteBalance(): Boolean {
-        return isManualPostProcessingSupported &&
-                availableAwbModes.contains(CameraMetadata.CONTROL_AWB_MODE_OFF) &&
-                isCaptureRequestKeyAvailable(CaptureRequest.COLOR_CORRECTION_MODE.name) &&
-                isCaptureRequestKeyAvailable(CaptureRequest.COLOR_CORRECTION_GAINS.name) &&
-                isCaptureRequestKeyAvailable(CaptureRequest.COLOR_CORRECTION_TRANSFORM.name)
-    }
-
-    private fun canUseManualMatrixWhiteBalance(snapshot: WhiteBalanceResultSnapshot?): Boolean {
-        return supportsManualMatrixWhiteBalance() &&
-                snapshot?.gains != null &&
-                (hasColorMatrixWhiteBalanceTransformSupport() || snapshot.transform != null)
-    }
-
-    private fun hasColorMatrixWhiteBalanceTransformSupport(): Boolean {
-        val characteristics = resolveActiveWhiteBalanceCharacteristics() ?: return false
-        return characteristics.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1) != null ||
-                characteristics.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2) != null
-    }
-
-    private fun readWhiteBalanceResult(result: CaptureResult, awbMode: Int): WhiteBalanceResultSnapshot {
-        val cctTemperature = if (Build.VERSION.SDK_INT >= 36) {
-            result.get(CaptureResult.COLOR_CORRECTION_COLOR_TEMPERATURE)
-        } else {
-            null
-        }
-        val cctTint = if (Build.VERSION.SDK_INT >= 36) {
-            result.get(CaptureResult.COLOR_CORRECTION_COLOR_TINT)
-        } else {
-            null
-        }
-        return WhiteBalanceResultSnapshot(
-            awbMode = awbMode,
-            colorTemperature = cctTemperature,
-            colorTint = cctTint,
-            gains = readColorCorrectionGains(result),
-            transform = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+        PLog.d(
+            TAG,
+            "White balance output: camera=$cameraId, calibrated=${usesSensorCalibratedWhiteBalance()}, " +
+                "CCT=$cctWhiteBalanceRange"
         )
     }
 
-    private fun readColorCorrectionGains(result: CaptureResult): RggbChannelVector? {
-        return result.readMetadataOrNull(CaptureResult.COLOR_CORRECTION_GAINS, getActiveOpenCameraId())
+    private fun switchWhiteBalanceOutput(cameraId: String): Boolean {
+        if (cameraId == whiteBalanceCameraId) return false
+        configureWhiteBalanceOutput(
+            cameraId,
+            getCameraCharacteristicsOrNull(cameraId, "white balance"),
+            preserveManualTemperature = true,
+        )
+        return true
     }
 
-    private fun resolveWhiteBalanceControlPath(
-        snapshot: WhiteBalanceResultSnapshot? = lastWhiteBalanceResult
-    ): WhiteBalanceControlPath {
-        if (snapshot == null) return WhiteBalanceControlPath.UNAVAILABLE
-        if (canUseManualMatrixWhiteBalance(snapshot)) {
-            return WhiteBalanceControlPath.MATRIX
+    private fun updateWhiteBalanceFromPreview(result: TotalCaptureResult) {
+        val logicalPhysicalId = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+        val physicalId = activeOutputPhysicalCameraId ?: logicalPhysicalId
+        val manualMode = CameraMetadata.CONTROL_AWB_MODE_OFF
+        val wasManual = _state.value.awbMode == manualMode
+        val outputChanged = physicalId?.let(::switchWhiteBalanceOutput) == true
+        val state = _state.value
+        val frame = physicalId?.let { result.physicalCameraResults[it] }
+            ?: result.takeIf { logicalPhysicalId == null || logicalPhysicalId == physicalId }
+        val resultMode = frame?.get(CaptureResult.CONTROL_AWB_MODE)
+            ?: result.get(CaptureResult.CONTROL_AWB_MODE)
+        if (frame != null && resultMode == state.awbMode) {
+            val gains = frame.readMetadataOrNull(CaptureResult.COLOR_CORRECTION_GAINS, whiteBalanceCameraId)
+            // The CCT result fields describe the manual CCT mode. Auto uses the applied gains.
+            val isNativeCct = Build.VERSION.SDK_INT >= 36 && resultMode == manualMode &&
+                frame.get(CaptureResult.COLOR_CORRECTION_MODE) == CaptureResult.COLOR_CORRECTION_MODE_CCT
+            val temperature = if (isNativeCct) {
+                frame.readMetadataOrNull(CaptureResult.COLOR_CORRECTION_COLOR_TEMPERATURE, whiteBalanceCameraId)
+                    ?.takeIf { it > 0 }
+            } else if (resultMode != manualMode && gains != null) {
+                whiteBalanceCalibration?.estimateTemperature(gains)
+            } else null
+            val tint = if (isNativeCct) {
+                frame.readMetadataOrNull(CaptureResult.COLOR_CORRECTION_COLOR_TINT, whiteBalanceCameraId)
+            } else null
+            if (resultMode != manualMode && temperature != null && gains != null &&
+                gains.hasValidWhiteBalanceGains() && usesSensorCalibratedWhiteBalance()
+            ) {
+                val transform = frame.readMetadataOrNull(CaptureResult.COLOR_CORRECTION_TRANSFORM, whiteBalanceCameraId)
+                if (transform != null) {
+                    latestAutoWhiteBalanceReference = AutoWhiteBalanceReference(
+                        temperature, ManualWhiteBalanceMatrix(gains, transform),
+                    )
+                }
+            }
+            val useMatrix = if (state.awbMode == manualMode) {
+                state.manualWhiteBalanceMatrix != null
+            } else {
+                latestAutoWhiteBalanceReference != null
+            }
+            val range = whiteBalanceTemperatureRange(useMatrix)
+            val newCanAdjust = canAdjustManualWhiteBalance()
+            val newGains = gains?.toStateGains()
+            // AWB telemetry is continuous: publish on discrete changes immediately,
+            // otherwise at most ~10Hz, so preview frames stop copying the state.
+            val discreteChanged = newCanAdjust != state.canAdjustWhiteBalance ||
+                range.lower != state.awbTemperatureMin ||
+                range.upper != state.awbTemperatureMax
+            val telemetryChanged = temperature != state.actualAwbTemperature ||
+                tint != state.actualAwbTint ||
+                newGains != state.actualAwbGains
+            if (discreteChanged || telemetryChanged) {
+                val nowMs = SystemClock.elapsedRealtime()
+                if (discreteChanged || nowMs - lastTelemetryStateUpdateMs >= TELEMETRY_UPDATE_INTERVAL_MS) {
+                    if (telemetryChanged) lastTelemetryStateUpdateMs = nowMs
+                    _state.update {
+                        it.copy(
+                            actualAwbTemperature = temperature,
+                            actualAwbTint = tint,
+                            actualAwbGains = newGains,
+                            canAdjustWhiteBalance = newCanAdjust,
+                            awbTemperatureMin = range.lower,
+                            awbTemperatureMax = range.upper,
+                        )
+                    }
+                }
+            }
         }
-        if (supportsCctWhiteBalance() &&
-            snapshot.colorTemperature != null &&
-            snapshot.colorTint != null
+        val pendingTemperature = pendingRetainedAwbTemperature
+        if (pendingTemperature != null && canAdjustManualWhiteBalance() &&
+            (!usesSensorCalibratedWhiteBalance() || resultMode != manualMode)
         ) {
-            return WhiteBalanceControlPath.CCT
-        }
-        return WhiteBalanceControlPath.UNAVAILABLE
-    }
-
-    private fun canAdjustManualWhiteBalance(snapshot: WhiteBalanceResultSnapshot? = lastWhiteBalanceResult): Boolean {
-        return resolveWhiteBalanceControlPath(snapshot) != WhiteBalanceControlPath.UNAVAILABLE
-    }
-
-    private fun createManualWhiteBalanceAnchor(
-        snapshot: WhiteBalanceResultSnapshot?,
-        baseTemperature: Int
-    ): ManualWhiteBalanceAnchor? {
-        return when (resolveWhiteBalanceControlPath(snapshot)) {
-            WhiteBalanceControlPath.CCT -> {
-                val tint = snapshot?.colorTint ?: return null
-                ManualWhiteBalanceAnchor(
-                    controlPath = WhiteBalanceControlPath.CCT,
-                    baseTemperature = baseTemperature,
-                    colorTint = tint,
-                    gains = null,
-                    transform = null
-                )
-            }
-
-            WhiteBalanceControlPath.MATRIX -> {
-                val gains = snapshot?.gains ?: return null
-                val transform = buildColorMatrixWhiteBalanceTransform(gains)
-                    ?: snapshot.transform
-                    ?: return null
-                ManualWhiteBalanceAnchor(
-                    controlPath = WhiteBalanceControlPath.MATRIX,
-                    baseTemperature = baseTemperature,
-                    colorTint = null,
-                    gains = gains,
-                    transform = transform
-                )
-            }
-
-            WhiteBalanceControlPath.UNAVAILABLE -> null
+            setAwbTemperature(pendingTemperature)
+        } else if (outputChanged && wasManual) {
+            updatePreviewWhiteBalance()
         }
     }
+
+    private fun RggbChannelVector.hasValidWhiteBalanceGains(): Boolean =
+        minOf(red, greenEven, greenOdd, blue) > 0f && maxOf(red, greenEven, greenOdd, blue).isFinite()
 
     private fun RggbChannelVector.toStateGains(): WhiteBalanceGains {
         return WhiteBalanceGains(
@@ -4654,12 +5668,14 @@ class Camera2Controller(private val context: Context) {
 
     private fun shouldUsePreviewStillFlashAeMode(state: CameraState): Boolean {
         return isFlashSupported &&
-            state.captureMode == CaptureMode.PHOTO &&
+            state.captureMode.isPhoto &&
             state.flashMode == CameraMetadata.FLASH_MODE_SINGLE &&
-            state.isIsoAuto &&
-            state.isShutterSpeedAuto &&
+            usesCameraAutoExposure(state) &&
             availableAeModes.contains(CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
     }
+
+    private fun usesCameraAutoExposure(state: CameraState): Boolean =
+        state.isAutoExposure || !supportsManualSensorExposure
 
     private fun applyExposureSettings(
         builder: CaptureRequest.Builder,
@@ -4674,55 +5690,28 @@ class Camera2Controller(private val context: Context) {
         val effectiveUseStillFlashAeMode = useStillFlashAeMode ||
             (!isCapture && shouldUsePreviewStillFlashAeMode(state))
 
-        // 根据曝光模式和闪光灯模式联合决定 AE_MODE
+        val useCameraAe = usesCameraAutoExposure(state)
         val aeMode = when {
-            // 1. 全自动曝光：静态闪光拍摄及其预览会话使用闪光 AE 模式；真正的预闪仍由
-            // CONTROL_AE_PRECAPTURE_TRIGGER 或静态拍摄请求触发
-            state.isIsoAuto && state.isShutterSpeedAuto -> {
-                if (state.captureMode == CaptureMode.VIDEO) {
-                    resolveSupportedAeMode(CaptureRequest.CONTROL_AE_MODE_ON)
-                } else {
-                    when {
-                        state.flashMode == CameraMetadata.FLASH_MODE_SINGLE &&
-                                effectiveUseStillFlashAeMode ->
-                            resolveStillFlashAeMode()
-
-                        else -> resolveSupportedAeMode(CaptureRequest.CONTROL_AE_MODE_ON)
-                    }
-                }
-            }
-            // 2. 手动曝光或半自动曝光：尝试使用 OFF 模式，如果设备不支持则退而求其次使用 ON
-            else -> {
-                if (isManualSensorSupported && availableAeModes.contains(CaptureRequest.CONTROL_AE_MODE_OFF)) {
-                    CaptureRequest.CONTROL_AE_MODE_OFF
-                } else {
-                    resolveSupportedAeMode(CaptureRequest.CONTROL_AE_MODE_ON)
-                }
-            }
+            !useCameraAe -> CaptureRequest.CONTROL_AE_MODE_OFF
+            state.captureMode.isPhoto && state.flashMode == CameraMetadata.FLASH_MODE_SINGLE &&
+                effectiveUseStillFlashAeMode -> resolveStillFlashAeMode()
+            else -> resolveSupportedAeMode(CaptureRequest.CONTROL_AE_MODE_ON)
         }
 
         builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
 
-        // 如果是全自动曝光，设置曝光补偿
-        if (state.isIsoAuto && state.isShutterSpeedAuto) {
+        if (useCameraAe) {
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, state.exposureCompensation)
         } else {
-            // 手动曝光 / 半自动曝光：手动设置 ISO 和快门
-            // 只有在支持 MANUAL_SENSOR 的设备上才设置，否则保持自动
-            if (isManualSensorSupported) {
-                builder.set(CaptureRequest.SENSOR_SENSITIVITY, state.iso)
+            builder.set(CaptureRequest.SENSOR_SENSITIVITY, state.iso)
+            val exposureTime = if (isCapture) state.shutterSpeed else coercePreviewExposureTime(state)
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureTime)
 
-                // 预览时限制曝光时间，防止画面卡死；拍摄时使用完整的用户设置
-                val exposureTime = if (isCapture) {
-                    state.shutterSpeed
-                } else {
-                    coercePreviewExposureTime(state)
-                }
-                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureTime)
-            }
-
-            // 拍摄时设置低帧率范围以支持长曝光
-            if (isCapture && state.captureMode == CaptureMode.PHOTO) {
+            // 仅在实际长曝光超出预览帧周期时降低帧率范围，避免常规手动快门触发 sensor 模式切换
+            if (isCapture &&
+                state.captureMode.isPhoto &&
+                state.shutterSpeed > getMaxPreviewExposureTime(state)
+            ) {
                 try {
                     val characteristics = getActiveOpenCameraCharacteristics() ?: return
                     val availableFpsRanges =
@@ -4790,7 +5779,8 @@ class Camera2Controller(private val context: Context) {
     }
 
     private fun shouldApplyRawMinShutterLimit(state: CameraState): Boolean {
-        return state.captureMode == CaptureMode.PHOTO &&
+        return supportsManualSensorExposure &&
+                state.captureMode.isPhoto &&
                 state.rawMinShutterSpeedNs > 0L &&
                 state.isIsoAuto &&
                 state.isShutterSpeedAuto &&
@@ -4826,22 +5816,26 @@ class Camera2Controller(private val context: Context) {
     private fun applyWhiteBalanceSettings(
         builder: CaptureRequest.Builder,
         state: CameraState,
-        isCapture: Boolean
+        isCapture: Boolean,
     ) {
         if (state.awbMode != CameraMetadata.CONTROL_AWB_MODE_OFF) {
             applyAutoWhiteBalanceSettings(builder, state, isCapture)
             return
         }
 
-        val anchor = manualWhiteBalanceAnchor
-        when (anchor?.controlPath ?: WhiteBalanceControlPath.UNAVAILABLE) {
-            WhiteBalanceControlPath.CCT -> applyCctWhiteBalanceSettings(builder, state, isCapture, anchor)
-            WhiteBalanceControlPath.MATRIX -> applyMatrixWhiteBalanceSettings(builder, state, isCapture, anchor)
-            WhiteBalanceControlPath.UNAVAILABLE -> applyAutoWhiteBalanceSettings(
-                builder = builder,
-                state = state.copy(awbMode = CameraMetadata.CONTROL_AWB_MODE_AUTO),
-                isCapture = isCapture
-            )
+        val matrix = state.manualWhiteBalanceMatrix
+        if (matrix != null) {
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
+            builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+            builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, matrix.gains)
+            builder.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, matrix.transform)
+        } else if (Build.VERSION.SDK_INT >= 36) {
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
+            builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_CCT)
+            builder.set(CaptureRequest.COLOR_CORRECTION_COLOR_TEMPERATURE, state.awbTemperature)
+            builder.set(CaptureRequest.COLOR_CORRECTION_COLOR_TINT, 0)
         }
     }
 
@@ -4866,8 +5860,10 @@ class Camera2Controller(private val context: Context) {
         builder.set(CaptureRequest.CONTROL_AWB_LOCK, shouldLockAwb)
 
         // 自动白平衡：拍照优先高质量色彩校正，预览维持快速路径
-        if (isManualPostProcessingSupported) {
-            val colorCorrectionMode = if (isCapture && state.captureMode == CaptureMode.PHOTO) {
+        if (isManualPostProcessingSupported || cctWhiteBalanceRange != null) {
+            val colorCorrectionMode = if (
+                isCapture && state.captureMode.isPhoto && isManualPostProcessingSupported
+            ) {
                 CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY
             } else {
                 CaptureRequest.COLOR_CORRECTION_MODE_FAST
@@ -4876,133 +5872,12 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
-    private fun applyCctWhiteBalanceSettings(
-        builder: CaptureRequest.Builder,
-        state: CameraState,
-        isCapture: Boolean,
-        anchor: ManualWhiteBalanceAnchor?
-    ) {
-        if (Build.VERSION.SDK_INT < 36 || anchor?.colorTint == null) {
-            applyAutoWhiteBalanceSettings(
-                builder = builder,
-                state = state.copy(awbMode = CameraMetadata.CONTROL_AWB_MODE_AUTO),
-                isCapture = isCapture
-            )
-            return
-        }
-        val range = resolveAwbTemperatureRange()
-        builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
-        builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
-        builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_CCT)
-        builder.set(
-            CaptureRequest.COLOR_CORRECTION_COLOR_TEMPERATURE,
-            coerceCctAwbTemperature(state.awbTemperature.coerceIn(range.lower, range.upper))
-        )
-        builder.set(CaptureRequest.COLOR_CORRECTION_COLOR_TINT, anchor.colorTint)
-    }
-
-    private fun applyMatrixWhiteBalanceSettings(
-        builder: CaptureRequest.Builder,
-        state: CameraState,
-        isCapture: Boolean,
-        anchor: ManualWhiteBalanceAnchor?
-    ) {
-        val resolvedAnchor = anchor ?: return applyAutoWhiteBalanceSettings(
-            builder = builder,
-            state = state.copy(awbMode = CameraMetadata.CONTROL_AWB_MODE_AUTO),
-            isCapture = isCapture
-        )
-        val gains = resolvedAnchor.gains ?: return applyAutoWhiteBalanceSettings(
-            builder = builder,
-            state = state.copy(awbMode = CameraMetadata.CONTROL_AWB_MODE_AUTO),
-            isCapture = isCapture
-        )
-        val resolvedGains = resolveManualMatrixGains(state.awbTemperature, resolvedAnchor, gains)
-        val transform = buildColorMatrixWhiteBalanceTransform(resolvedGains)
-            ?: resolvedAnchor.transform
-            ?: return applyAutoWhiteBalanceSettings(
-                builder = builder,
-                state = state.copy(awbMode = CameraMetadata.CONTROL_AWB_MODE_AUTO),
-                isCapture = isCapture
-            )
-        builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
-        builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
-        builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-        builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, resolvedGains)
-        builder.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, transform)
-    }
-
-    private fun buildColorMatrixWhiteBalanceTransform(gains: RggbChannelVector): ColorSpaceTransform? {
-        val characteristics = resolveActiveWhiteBalanceCharacteristics() ?: return null
-        val calibration = RawColorCalibrationPolicy.fromCharacteristics(characteristics)
-        val colorMatrix1 = calibration.colorMatrix1?.let(::extractMatrix3x3)
-        val colorMatrix2 = calibration.colorMatrix2?.let(::extractMatrix3x3)
-        if (colorMatrix1 == null && colorMatrix2 == null) return null
-
-        val matrix = DngSdkColorSpec.computeCameraToWorkingMatrix(
-            colorMatrix1 = colorMatrix1,
-            colorMatrix2 = colorMatrix2,
-            forwardMatrix1 = calibration.forwardMatrix1?.let(::extractMatrix3x3),
-            forwardMatrix2 = calibration.forwardMatrix2?.let(::extractMatrix3x3),
-            calibrationIlluminant1 = calibration.illuminant1,
-            calibrationIlluminant2 = calibration.illuminant2,
-            cameraCalibration1 = calibration.calibration1?.let(::extractMatrix3x3),
-            cameraCalibration2 = calibration.calibration2?.let(::extractMatrix3x3),
-            whiteBalanceGains = floatArrayOf(gains.red, gains.greenEven, gains.greenOdd, gains.blue),
-            workingColorSpace = RawColorSpace.SRGB
-        ) ?: return null
-
-        return removeWhiteBalanceFromColorTransform(matrix, gains).toColorSpaceTransform()
-    }
-
-    private fun removeWhiteBalanceFromColorTransform(
-        rawCameraToSrgb: FloatArray,
-        gains: RggbChannelVector
-    ): FloatArray {
-        val redGain = gains.red.coerceAtLeast(1e-3f)
-        val greenGain = ((gains.greenEven + gains.greenOdd) * 0.5f).coerceAtLeast(1e-3f)
-        val blueGain = gains.blue.coerceAtLeast(1e-3f)
-        val result = rawCameraToSrgb.copyOf()
-
-        // Camera2 applies COLOR_CORRECTION_GAINS before COLOR_CORRECTION_TRANSFORM.
-        // DNG-style ColorMatrix math bakes CameraNeutral/WB into the matrix, so divide
-        // matrix columns by the gains to avoid applying white balance twice.
-        for (row in 0 until 3) {
-            result[row * 3] /= redGain
-            result[row * 3 + 1] /= greenGain
-            result[row * 3 + 2] /= blueGain
-        }
-        return result
-    }
-
-    private fun resolveActiveWhiteBalanceCharacteristics(): CameraCharacteristics? {
-        val candidateIds = buildList {
-            activeOutputPhysicalCameraId?.let(::add)
-            getCurrentOpenCameraId().takeIf { it.isNotEmpty() }?.let(::add)
-            _state.value.currentCameraId.takeIf { it.isNotEmpty() }?.let(::add)
-        }.distinct()
-
-        for (cameraId in candidateIds) {
-            getCameraCharacteristicsOrNull(cameraId, "white balance color matrix")?.let { return it }
-        }
-        return getActiveOpenCameraCharacteristics()
-    }
-
     private fun extractMatrix3x3(transform: ColorSpaceTransform): FloatArray {
         return FloatArray(9) { index ->
             val row = index / 3
             val col = index % 3
             transform.getElement(col, row).toFloat()
         }
-    }
-
-    private fun FloatArray.toColorSpaceTransform(): ColorSpaceTransform? {
-        if (size != 9 || any { !it.isFinite() }) return null
-        val rationals = Array(9) { index ->
-            val value = this[index].coerceIn(-1.5f, 3f)
-            Rational((value * 1_000_000f).roundToInt(), 1_000_000)
-        }
-        return ColorSpaceTransform(rationals)
     }
 
     /**
@@ -5037,7 +5912,7 @@ class Camera2Controller(private val context: Context) {
 
         when (state.flashMode) {
             CameraMetadata.FLASH_MODE_SINGLE -> {
-                if (!state.isIsoAuto || !state.isShutterSpeedAuto) {
+                if (!usesCameraAutoExposure(state)) {
                     // Manual/semi-manual exposure has no AE precapture convergence.
                     // Fire a single flash only for the still request.
                     builder.set(
@@ -5087,24 +5962,20 @@ class Camera2Controller(private val context: Context) {
     private fun applyZoomSettings(
         builder: CaptureRequest.Builder,
         state: CameraState,
-        isCapture: Boolean = false,
     ) {
         val openCameraId = getActiveOpenCameraId()
         if (openCameraId.isEmpty()) return
 
         try {
             val characteristics = resolveZoomRequestCharacteristics(openCameraId)
-            val maxZoom = characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+            val camera = state.getCurrentCameraInfo()
             val zoomRatioRange = characteristics.readMetadataOrNull(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-            val minZoom = zoomRatioRange?.lower ?: 1f
-            val maxSupportedZoom = zoomRatioRange?.upper ?: maxZoom
-            val userZoomRatio = state.zoomRatio.coerceIn(minZoom, maxSupportedZoom)
-            val zoomRatio = userZoomRatio
             val activeRect = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
 
             applyZoomRequestSettings(
                 builder = builder,
-                zoomRatio = zoomRatio,
+                camera = camera,
+                zoomRatio = clampZoomRatio(state.zoomRatio, camera, characteristics, zoomRatioRange),
                 activeRect = activeRect,
                 zoomRatioRange = zoomRatioRange,
                 resetCropAtUnitZoom = false
@@ -5127,13 +5998,44 @@ class Camera2Controller(private val context: Context) {
         return getCameraCharacteristicsCached(openCameraId)
     }
 
+    private fun hasActiveXiaomiOpticalZoom(camera: CameraInfo?): Boolean =
+        camera?.cameraId == activeOpenCameraId && activeOutputPhysicalCameraId == null &&
+            Xiaomi17UltraOpticalZoom.supports(camera)
+
+    private fun clampZoomRatio(
+        ratio: Float,
+        camera: CameraInfo?,
+        characteristics: CameraCharacteristics,
+        zoomRatioRange: Range<Float>?,
+    ): Float {
+        val maxDigitalZoom = zoomRatioRange?.upper
+            ?: characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+            ?: 1f
+        val maxZoom = if (hasActiveXiaomiOpticalZoom(camera)) {
+            maxOf(maxDigitalZoom, Xiaomi17UltraOpticalZoom.MAX_ZOOM_RATIO)
+        } else maxDigitalZoom
+        return ratio.coerceIn(zoomRatioRange?.lower ?: 1f, maxZoom)
+    }
+
     private fun applyZoomRequestSettings(
         builder: CaptureRequest.Builder,
+        camera: CameraInfo?,
         zoomRatio: Float,
         activeRect: Rect?,
         zoomRatioRange: android.util.Range<Float>?,
         resetCropAtUnitZoom: Boolean
     ) {
+        if (hasActiveXiaomiOpticalZoom(camera)) {
+            val focalLength = Xiaomi17UltraOpticalZoom.requestedFocalLengthMm(camera, zoomRatio)
+            Xiaomi17UltraOpticalZoom.applyFocalLength(builder, focalLength)
+            if (focalLength != null) {
+                zoomRatioRange?.let { builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1f) }
+                // Let Camera2 use the full active array in the request's distortion coordinate space.
+                builder.set(CaptureRequest.SCALER_CROP_REGION, null)
+                return
+            }
+        }
+
         if (shouldUseControlZoomRatio(zoomRatioRange)) {
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
             return
@@ -5196,7 +6098,7 @@ class Camera2Controller(private val context: Context) {
         try {
             val enhancedSelected = when (state.captureMode) {
                 CaptureMode.VIDEO -> state.videoConfig.stabilizationMode == VideoStabilizationMode.ENHANCED
-                CaptureMode.PHOTO -> state.photoPreviewStabilizationEnabled && !isCapture
+                CaptureMode.PHOTO, CaptureMode.PORTRAIT -> state.isPhotoPreviewStabilizationEnabled && !isCapture
             }
             if (enhancedSelected) {
                 // Some HALs advertise only OIS OFF while their preview template defaults to ON.
@@ -5305,10 +6207,14 @@ class Camera2Controller(private val context: Context) {
      */
     private fun applyEdgeSettings(builder: CaptureRequest.Builder, currentState: CameraState) {
         try {
-            val isVideo = currentState.captureMode == CaptureMode.VIDEO
-            val selectedEdgeLevel = if (isVideo) videoEdgeLevel else edgeLevel
-            val isBurst = !isVideo && currentState.requiresMultiFrameCaptureSequence
-            val effectiveEdgeLevel = if (isBurst && selectedEdgeLevel == 2) 1 else selectedEdgeLevel
+            val selectedEdgeLevel = when (currentState.captureMode) {
+                CaptureMode.VIDEO -> videoEdgeLevel
+                CaptureMode.PORTRAIT -> 0
+                CaptureMode.PHOTO -> edgeLevel
+            }
+            val useFastMultiFrameEdge = currentState.captureMode == CaptureMode.PHOTO &&
+                currentState.requiresMultiFrameCaptureSequence
+            val effectiveEdgeLevel = if (useFastMultiFrameEdge && selectedEdgeLevel == 2) 1 else selectedEdgeLevel
             val edgeMode = when (effectiveEdgeLevel) {
                 0 -> CaptureRequest.EDGE_MODE_OFF
                 1 -> CaptureRequest.EDGE_MODE_FAST
@@ -5332,7 +6238,7 @@ class Camera2Controller(private val context: Context) {
     }
 
     /**
-     * 预览（含视频录制的重复请求）将高质量降噪限制为快速；实际拍照保留拍摄降噪策略。
+     * 预览（含视频录制的重复请求）将高质量降噪限制为快速。人像成片请求保留高质量降噪。
      * OFF、MINIMAL 和 ZERO_SHUTTER_LAG 保留各自语义，不能按枚举数值比较质量等级。
      */
     private fun applyNoiseReductionSettings(
@@ -5344,12 +6250,15 @@ class Camera2Controller(private val context: Context) {
             val isVideo = currentState.captureMode == CaptureMode.VIDEO
             val selectedNrLevel = if (isVideo) {
                 currentState.videoConfig.effectiveInputMode.resolveNoiseReduction(videoNrLevel)
-            } else nrLevel
-            val isBurst = !isVideo && currentState.requiresMultiFrameCaptureSequence
-            val effectiveNrLevel = when {
-                !isCapture && selectedNrLevel == NoiseReductionLevel.HIGH_QUALITY -> NoiseReductionLevel.FAST
-                isBurst && selectedNrLevel == NoiseReductionLevel.HIGH_QUALITY -> NoiseReductionLevel.FAST
-                else -> selectedNrLevel
+            } else currentState.photoNoiseReductionLevel
+            val useFastMultiFrameNr = currentState.captureMode == CaptureMode.PHOTO &&
+                currentState.requiresMultiFrameCaptureSequence
+            val effectiveNrLevel = if (selectedNrLevel == NoiseReductionLevel.HIGH_QUALITY &&
+                (!isCapture || useFastMultiFrameNr)
+            ) {
+                NoiseReductionLevel.FAST
+            } else {
+                selectedNrLevel
             }
             val noiseReductionMode = when (effectiveNrLevel) {
                 NoiseReductionLevel.OFF -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
@@ -5387,7 +6296,7 @@ class Camera2Controller(private val context: Context) {
         state: CameraState,
         isCapture: Boolean
     ) {
-        if (!isCapture || state.captureMode != CaptureMode.PHOTO) {
+        if (!isCapture || !state.captureMode.isPhoto) {
             applyFastStillPostProcessingSettings(builder)
             return
         }
@@ -5484,8 +6393,7 @@ class Camera2Controller(private val context: Context) {
      */
     fun setNRLevel(level: Int) {
         val normalizedLevel = NoiseReductionLevel.normalize(level)
-        nrLevel = normalizedLevel
-        _state.value = _state.value.copy(nrLevel = normalizedLevel)
+        _state.update { it.copy(nrLevel = normalizedLevel) }
     }
 
     fun setVendorCaptureSettingsByLens(settingsByLens: VendorCaptureSettingsByLens) {
@@ -5607,6 +6515,45 @@ class Camera2Controller(private val context: Context) {
         restartCameraForRawCaptureOutputMismatch("RAW setting changed")
     }
 
+    fun setRawPreviewStream(stream: RawPreviewStream) {
+        if (requestedRawPreviewStream == stream) return
+        requestedRawPreviewStream = stream
+        cameraHandler?.let { handler ->
+            handler.removeCallbacks(applyRawPreviewStream)
+            handler.post(applyRawPreviewStream)
+        }
+    }
+
+    fun setRawCaptureFormat(format: RawCaptureFormat) {
+        if (requestedRawCaptureFormat == format) return
+        requestedRawCaptureFormat = format
+        cameraHandler?.let { handler ->
+            handler.removeCallbacks(applyRawCaptureOutput)
+            handler.post(applyRawCaptureOutput)
+        }
+    }
+
+    internal fun setRawPreviewLensShadingCorrectionEnabled(enabled: Boolean) {
+        rawPreviewLensShadingCorrectionEnabled = enabled
+    }
+
+    private fun reconfigureRawPreviewStreamIfNeeded(): Boolean {
+        val state = _state.value
+        if (sessionRawPreviewStream == requestedRawPreviewStream || captureSession == null ||
+            !state.isProfessionalMode || ultraHighResolutionAttempt != null || !isRawCaptureReader(imageReader)
+        ) return false
+        if (isRawPreviewInterruptedByCapture()) {
+            cameraHandler?.let { handler ->
+                handler.removeCallbacks(applyRawPreviewStream)
+                handler.postDelayed(applyRawPreviewStream, RAW_PREVIEW_FALLBACK_RETRY_MS)
+            }
+            return false
+        }
+        PLog.i(TAG, "Changing professional preview stream: $sessionRawPreviewStream -> $requestedRawPreviewStream")
+        createPreviewSession(openGeneration = cameraOpenGeneration)
+        return true
+    }
+
     fun setRawMinShutterSpeedNs(value: Long) {
         val resolvedValue = value.coerceAtLeast(0L)
         _state.value = _state.value.copy(rawMinShutterSpeedNs = resolvedValue)
@@ -5670,7 +6617,17 @@ class Camera2Controller(private val context: Context) {
      * 切换摄像头（前后置切换）
      */
     fun switchCamera() {
-        val currentLensType = _state.value.currentLensType
+        val state = _state.value
+        val currentLensType = state.currentLensType
+        if (state.captureMode == CaptureMode.PORTRAIT) {
+            val targetFacing = if (currentLensType == LensType.FRONT) {
+                CameraCharacteristics.LENS_FACING_BACK
+            } else {
+                CameraCharacteristics.LENS_FACING_FRONT
+            }
+            _state.update { it.withPortraitDefaultLens(targetFacing) }
+            return
+        }
 
         val nextLensType = if (currentLensType == LensType.FRONT) {
             LensType.BACK_MAIN
@@ -5694,11 +6651,7 @@ class Camera2Controller(private val context: Context) {
 
         targetCamera?.let { cam ->
             PLog.d(TAG, "Switching to lens: $lensType, cameraId: ${cam.cameraId}")
-            _state.value = _state.value.copy(
-                currentCameraId = cam.cameraId,
-                currentLensType = cam.lensType,
-                zoomRatio = 1f
-            )
+            selectCamera(cam)
         } ?: PLog.w(TAG, "Camera with lens type $lensType not found")
     }
 
@@ -5711,15 +6664,112 @@ class Camera2Controller(private val context: Context) {
 
         targetCamera?.let { cam ->
             PLog.d(TAG, "Switching to camera ID: $cameraId")
-            _state.value = _state.value.copy(
-                currentCameraId = cam.cameraId,
-                currentLensType = cam.lensType,
-                zoomRatio = 1f
-            )
+            selectCamera(cam)
         } ?: PLog.w(TAG, "Camera with ID $cameraId not found")
     }
 
+    private fun selectCamera(camera: CameraInfo) {
+        _state.update { it.withSelectedCamera(camera, zoomRatio = 1f) }
+    }
+
+    private fun CameraState.withSelectedCamera(camera: CameraInfo, zoomRatio: Float): CameraState {
+        val selected = if (currentCameraId == camera.cameraId) this else withoutPhysicalAperture()
+        return selected.copy(currentCameraId = camera.cameraId, currentLensType = camera.lensType, zoomRatio = zoomRatio)
+    }
+
+    private fun CameraState.withPortraitDefaultLens(lensFacing: Int): CameraState {
+        val cameras = availableCameras.filter { it.lensFacing == lensFacing && !it.isVirtualIszLens }
+        if (lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
+            val camera = cameras.firstOrNull() ?: return this
+            val focalLength = camera.focalLength35mmEquivalent
+            val zoom = if (focalLength.isFinite() && focalLength > 0f) {
+                (FRONT_PORTRAIT_FOCAL_LENGTH_MM / focalLength).coerceIn(camera.minZoom, camera.maxZoom)
+            } else 1f
+            return withSelectedCamera(camera, zoom)
+        }
+
+        val camera = cameras
+            .filter { it.focalLength35mmEquivalent.isFinite() && it.focalLength35mmEquivalent > 0f }
+            .minByOrNull { abs(it.focalLength35mmEquivalent - REAR_PORTRAIT_FOCAL_LENGTH_MM) }
+            ?: cameras.firstOrNull { it.lensType == LensType.BACK_MAIN }
+            ?: cameras.firstOrNull()
+            ?: return this
+        return withSelectedCamera(camera, zoomRatio = 1f)
+    }
+
+    private fun CameraState.withoutPhysicalAperture(): CameraState = copy(
+        physicalAperture = null,
+        availableApertures = emptyList(),
+        requestedPhysicalAperture = null,
+    )
+
 // ==================== 曝光控制 ====================
+
+    fun setPhysicalAperture(aperture: Float) = changePhysicalAperture { aperture }
+
+    fun setPhysicalApertureAuto(enabled: Boolean) = changePhysicalAperture { state ->
+        if (enabled) {
+            null
+        } else {
+            state.requestedPhysicalAperture ?: state.availableApertures.minByOrNull { aperture ->
+                abs(aperture - (state.physicalAperture ?: aperture))
+            }
+        }
+    }
+
+    private fun changePhysicalAperture(select: (CameraState) -> Float?) {
+        val handler = cameraHandler ?: return
+        if (Looper.myLooper() != handler.looper) {
+            handler.post { changePhysicalAperture(select) }
+            return
+        }
+        val state = _state.value
+        if (apertureSelectedCameraId != state.currentCameraId || !state.isApertureAdjustable) return
+        val aperture = select(state)
+        if (aperture == state.requestedPhysicalAperture ||
+            (aperture != null && aperture !in state.availableApertures)
+        ) return
+
+        val previousAperture = state.requestedPhysicalAperture ?: state.physicalAperture
+        val exposureBias = if (!state.isIsoAuto && !state.isShutterSpeedAuto &&
+            aperture != null && previousAperture != null
+        ) {
+            state.exposureBias + (2.0 * ln(previousAperture.toDouble() / aperture) / ln(2.0)).toFloat()
+        } else {
+            state.exposureCompensation * state.getExposureCompensationStep()
+        }
+        rememberPhysicalAperture(aperture)
+        _state.update {
+            if (it.currentCameraId != state.currentCameraId) return@update it
+            it.copy(
+                requestedPhysicalAperture = aperture,
+                exposureBias = exposureBias,
+            ).withAperturePriorityShutterLimit()
+        }
+        PLog.d(TAG, "Aperture selected: camera=$apertureCameraId, requested=$aperture, actual=${state.physicalAperture}")
+        updatePreviewExposureAndFlash()
+    }
+
+    private fun rememberPhysicalAperture(aperture: Float?) {
+        val cameraId = apertureCameraId ?: return
+        if (aperture != null) {
+            requestedAperturesByCamera[cameraId] = aperture
+        } else {
+            requestedAperturesByCamera.remove(cameraId)
+            previewRequestBuilder?.let { builder ->
+                lensAperture.control?.clearFrom(builder, defaultPreviewAperture)
+                applyCustomVendorCaptureRequestKeys(builder, isCapture = false)
+            }
+        }
+    }
+
+    private fun updatePreviewExposureAndFlash() {
+        val builder = previewRequestBuilder ?: return
+        val state = _state.value
+        applyExposureSettings(builder, state, isCapture = false)
+        applyFlashSettings(builder, state, isCapture = false, useStillFlashTrigger = false)
+        updatePreview()
+    }
 
     /** Serialize user changes and their snapshots with the asynchronous focus controls. */
     fun updateUserCaptureSettings(
@@ -5778,10 +6828,8 @@ class Camera2Controller(private val context: Context) {
             (settings.exposureCompensationEv / evStep).roundToInt()
                 .coerceIn(evRange.lower, evRange.upper)
         } else 0
-        val supportsManualExposure = isManualSensorSupported &&
-            availableAeModes.contains(CaptureRequest.CONTROL_AE_MODE_OFF)
-        val isoAuto = settings.isIsoAuto || !supportsManualExposure
-        val shutterAuto = settings.isShutterSpeedAuto || !supportsManualExposure
+        val isoAuto = settings.isIsoAuto || !supportsManualSensorExposure
+        val shutterAuto = settings.isShutterSpeedAuto || !supportsManualSensorExposure
         val isoRange = current.getIsoRange()
         val restoredIso = settings.iso.coerceIn(isoRange.lower, isoRange.upper)
         val restoredShutter = coerceManualShutterSpeed(current, settings.shutterSpeedNs)
@@ -5803,11 +6851,13 @@ class Camera2Controller(private val context: Context) {
         if (!settings.isAutoFocus) setFocusDistance(settings.focusDistance)
         if (settings.isHyperfocalFocusEnabled) setHyperfocalFocusEnabled(true)
 
-        // Manual WB needs a fresh CCT or gains/transform anchor from this camera session.
-        manualWhiteBalanceAnchor = null
         if (settings.awbMode == CameraMetadata.CONTROL_AWB_MODE_OFF) {
             setAwbMode(CameraMetadata.CONTROL_AWB_MODE_AUTO)
-            pendingRetainedAwbTemperature = settings.awbTemperature
+            if (!usesSensorCalibratedWhiteBalance() && cctWhiteBalanceRange != null) {
+                setAwbTemperature(settings.awbTemperature)
+            } else {
+                pendingRetainedAwbTemperature = settings.awbTemperature
+            }
         } else {
             setAwbMode(settings.awbMode)
         }
@@ -5926,16 +6976,16 @@ class Camera2Controller(private val context: Context) {
         val evStep = currentState.getExposureCompensationStep()
         val sliderBias = currentState.exposureCompensation * evStep
 
+        if (enabled && !currentState.isApertureAuto && apertureSelectedCameraId == currentState.currentCameraId) {
+            rememberPhysicalAperture(null)
+        }
         _state.value = currentState.copy(
             isIsoAuto = enabled,
             isShutterSpeedAuto = enabled,
+            requestedPhysicalAperture = currentState.requestedPhysicalAperture.takeUnless { enabled },
             exposureBias = if (enabled) sliderBias else currentState.exposureBias
         )
-
-        previewRequestBuilder?.apply {
-            applyExposureSettings(this, _state.value, false)
-            updatePreview()
-        }
+        updatePreviewExposureAndFlash()
     }
 
     /**
@@ -5953,7 +7003,7 @@ class Camera2Controller(private val context: Context) {
         _state.value = currentState.copy(
             isIsoAuto = enabled,
             exposureBias = exposureBias
-        )
+        ).withAperturePriorityShutterLimit()
         previewRequestBuilder?.apply {
             applyExposureSettings(this, _state.value, false)
             updatePreview()
@@ -5975,114 +7025,89 @@ class Camera2Controller(private val context: Context) {
         _state.value = currentState.copy(
             isShutterSpeedAuto = enabled,
             exposureBias = exposureBias
-        )
+        ).withAperturePriorityShutterLimit()
         previewRequestBuilder?.apply {
             applyExposureSettings(this, _state.value, false)
             updatePreview()
         }
     }
 
-    /**
-     * 设置白平衡模式
-     */
     fun setAwbMode(mode: Int) {
         pendingRetainedAwbTemperature = null
-        val normalizedMode = if (availableAwbModes.isEmpty() || mode in availableAwbModes) {
-            mode
-        } else {
-            CameraMetadata.CONTROL_AWB_MODE_AUTO
-        }
-
-        if (normalizedMode == CameraMetadata.CONTROL_AWB_MODE_OFF) {
-            val snapshot = lastWhiteBalanceResult
-            if (!canAdjustManualWhiteBalance(snapshot)) {
-                PLog.w(TAG, "Manual white balance ignored: current CCT or gains/transform result is unavailable")
-                _state.value = _state.value.copy(
-                    awbMode = CameraMetadata.CONTROL_AWB_MODE_AUTO,
-                    canAdjustWhiteBalance = false
-                )
-                previewRequestBuilder?.apply {
-                    applyWhiteBalanceSettings(this, _state.value, false)
-                    updatePreview()
-                }
-                return
+        if (mode == CameraMetadata.CONTROL_AWB_MODE_OFF) {
+            val state = _state.value
+            if (state.awbMode != CameraMetadata.CONTROL_AWB_MODE_OFF) {
+                setAwbTemperature(state.actualAwbTemperature ?: state.awbTemperature)
             }
-
-            val range = resolveAwbTemperatureRange()
-            val initialTemperature = (
-                    snapshot?.colorTemperature
-                        ?: _state.value.actualAwbTemperature
-                        ?: snapshot?.gains?.let(::estimateKelvinFromRggbGains)
-                        ?: _state.value.awbTemperature
-                    ).coerceIn(range.lower, range.upper)
-            val anchor = createManualWhiteBalanceAnchor(snapshot, initialTemperature)
-            if (anchor == null) {
-                PLog.w(TAG, "Manual white balance ignored: failed to freeze current white balance result")
-                _state.value = _state.value.copy(
-                    awbMode = CameraMetadata.CONTROL_AWB_MODE_AUTO,
-                    canAdjustWhiteBalance = false
-                )
-                previewRequestBuilder?.apply {
-                    applyWhiteBalanceSettings(this, _state.value, false)
-                    updatePreview()
-                }
-                return
-            }
-            manualWhiteBalanceAnchor = anchor
-            _state.value = _state.value.copy(
-                awbMode = CameraMetadata.CONTROL_AWB_MODE_OFF,
-                awbTemperature = initialTemperature,
-                canAdjustWhiteBalance = true
-            )
-        } else {
-            manualWhiteBalanceAnchor = null
-            _state.value = _state.value.copy(awbMode = normalizedMode)
-        }
-
-        previewRequestBuilder?.apply {
-            applyWhiteBalanceSettings(this, _state.value, false)
-            updatePreview()
-        }
-    }
-
-    /**
-     * 设置白平衡色温（Kelvin）
-     *
-     * App 可调范围为 2000K - 8000K；CCT 下发时再按设备上报范围夹住。
-     * 没有当前真实 CCT 或 RGGB gains + color transform 时忽略手动调整。
-     */
-    fun setAwbTemperature(kelvin: Int) {
-        val range = resolveAwbTemperatureRange()
-        val clampedKelvin = kelvin.coerceIn(range.lower, range.upper)
-        val snapshot = lastWhiteBalanceResult
-        val anchor = manualWhiteBalanceAnchor ?: createManualWhiteBalanceAnchor(
-            snapshot = snapshot,
-            baseTemperature = snapshot?.colorTemperature
-                ?: _state.value.actualAwbTemperature
-                ?: snapshot?.gains?.let(::estimateKelvinFromRggbGains)
-                ?: clampedKelvin
-        )?.also { manualWhiteBalanceAnchor = it }
-        if (anchor == null) {
-            PLog.w(TAG, "Manual white balance temperature ignored: current CCT or gains/transform result is unavailable")
             return
         }
 
+        val normalizedMode = mode.takeIf { availableAwbModes.isEmpty() || it in availableAwbModes }
+            ?: CameraMetadata.CONTROL_AWB_MODE_AUTO
+        if (_state.value.awbMode == normalizedMode) return
+        latestAutoWhiteBalanceReference = null
+        val range = whiteBalanceTemperatureRange(useMatrix = false)
+        _state.update {
+            it.copy(
+                awbMode = normalizedMode,
+                manualWhiteBalanceMatrix = null,
+                actualAwbTemperature = null,
+                actualAwbTint = null,
+                actualAwbGains = null,
+                canAdjustWhiteBalance = canAdjustManualWhiteBalance(),
+                awbTemperatureMin = range.lower,
+                awbTemperatureMax = range.upper,
+            )
+        }
+        updatePreviewWhiteBalance()
+    }
+
+    fun setAwbTemperature(kelvin: Int) {
+        val state = _state.value
+        val reference = latestAutoWhiteBalanceReference
+        if (reference == null && cctWhiteBalanceRange == null) return
+        val range = whiteBalanceTemperatureRange(useMatrix = reference != null)
+        val temperature = kelvin.coerceIn(range.lower, range.upper)
+        val matrix = if (reference != null) {
+            val gains = whiteBalanceCalibration?.changeTemperature(
+                reference.correction.gains, reference.kelvin, temperature,
+            ) ?: return
+            reference.correction.copy(gains = gains)
+        } else null
         pendingRetainedAwbTemperature = null
+        if (state.awbMode == CameraMetadata.CONTROL_AWB_MODE_OFF &&
+            state.awbTemperature == temperature && state.manualWhiteBalanceMatrix == matrix
+        ) return
 
-        _state.value = _state.value.copy(
-            awbTemperature = clampedKelvin,
-            awbMode = CameraMetadata.CONTROL_AWB_MODE_OFF,
-            canAdjustWhiteBalance = true
-        )
-
-        previewRequestBuilder?.apply {
-            applyWhiteBalanceSettings(this, _state.value, false)
+        _state.update {
+            it.copy(
+                awbMode = CameraMetadata.CONTROL_AWB_MODE_OFF,
+                awbTemperature = temperature,
+                manualWhiteBalanceMatrix = matrix,
+                actualAwbTemperature = null,
+                actualAwbTint = null,
+                actualAwbGains = null,
+                canAdjustWhiteBalance = true,
+                awbTemperatureMin = range.lower,
+                awbTemperatureMax = range.upper,
+            )
+        }
+        if (state.awbMode != CameraMetadata.CONTROL_AWB_MODE_OFF && reference != null) {
             PLog.d(
                 TAG,
-                "AWB temperature set to: ${clampedKelvin}K (${anchor.controlPath.name})"
+                "Manual white balance reference: camera=$whiteBalanceCameraId, ${reference.kelvin}K, " +
+                    "gains=${reference.correction.gains}, transform=${reference.correction.transform}",
             )
-            updatePreview()
         }
+        val path = if (matrix != null) "gains=${matrix.gains}" else "Camera2 CCT"
+        PLog.d(TAG, "White balance: ${temperature}K ($path)")
+        updatePreviewWhiteBalance()
+    }
+
+    private fun updatePreviewWhiteBalance() {
+        val builder = previewRequestBuilder ?: return
+        applyWhiteBalanceSettings(builder, _state.value, isCapture = false)
+        updatePreview()
     }
 
     /**
@@ -6103,6 +7128,24 @@ class Camera2Controller(private val context: Context) {
         applyMeteringRegions()
         updatePreview()
         PLog.d(TAG, "测光模式: $mode")
+    }
+
+    fun setRawAdaptiveMeteringEnabled(enabled: Boolean) {
+        val handler = cameraHandler
+        if (handler != null && Looper.myLooper() != handler.looper) {
+            handler.post { setRawAdaptiveMeteringEnabled(enabled) }
+            return
+        }
+        _state.update { it.copy(rawAdaptiveMeteringEnabled = enabled) }
+        if (clearUnavailableMeteringPoint()) updatePreview()
+    }
+
+    private fun clearUnavailableMeteringPoint(): Boolean {
+        val state = _state.value
+        if (state.meteringPoint == null || state.canSetMeteringPoint) return false
+        _state.update { it.copy(meteringPoint = null) }
+        applyMeteringRegions()
+        return true
     }
 
     /**
@@ -6126,7 +7169,10 @@ class Camera2Controller(private val context: Context) {
             highlightPointSmoothedX = (alpha * x + (1 - alpha) * highlightPointSmoothedX).toFloat()
             highlightPointSmoothedY = (alpha * y + (1 - alpha) * highlightPointSmoothedY).toFloat()
         }
-        if (_state.value.effectiveMeteringMode == MeteringMode.HIGHLIGHT_PRIORITY) {
+        val state = _state.value
+        if (state.effectiveMeteringMode == MeteringMode.HIGHLIGHT_PRIORITY &&
+            state.meteringReferencePoint == null && currentEyeMeteringRequest() == null
+        ) {
             // 计算当前平滑点与上次发送点的位移距离
             val dist = hypot(
                 highlightPointSmoothedX.toDouble() - lastSentHighlightPointX,
@@ -6136,53 +7182,84 @@ class Camera2Controller(private val context: Context) {
             // 只有位移超过 8% (0.08) 或者这是初始化后的第一帧，才更新测光区域并触发预览
             // 这样可以避免微小的坐标抖动导致 AE 系统频繁重算测光
             if (dist > 0.08 || lastSentHighlightPointX < 0) {
-                lastSentHighlightPointX = highlightPointSmoothedX
-                lastSentHighlightPointY = highlightPointSmoothedY
-
                 applyMeteringRegions()
                 updatePreview()
             }
         }
     }
 
-    /**
-     * 根据当前测光模式设置默认 AE 区域
-     *
-     * 系统默认模式清除自定义 AE 区域，由 Camera2/设备自行决定测光行为；
-     * 点测光和高光优先模式设置加权区域；
-     * 平均测光模式设置全画面 AE 区域。
-     */
-    private fun applyMeteringRegions() {
+    /** 使用已确认的眼部位置更新当前模式的 AE 区域。 */
+    private fun applyMeteringRegions(updateHardware: Boolean = true) {
         val builder = previewRequestBuilder ?: return
         val currentState = _state.value
-        val mode = currentState.effectiveMeteringMode
-        if (mode == MeteringMode.SYSTEM_DEFAULT) {
-            clearCustomAeRegions(builder)
-            return
+        val eyeRequest = currentEyeMeteringRequest()
+        val eyeMapping = eyeRequest?.mapping
+        val eyePoint = eyeRequest?.viewPoint
+        if (currentState.eyeMeteringPoint != eyePoint) {
+            _state.update { it.copy(eyeMeteringPoint = eyePoint) }
         }
-        if (maxAeRegions <= 0) return
+        val mode = if (eyeMapping != null) currentState.meteringMode else currentState.effectiveMeteringMode
+        val explicitPoint = currentState.meteringReferencePoint
+        val target = when {
+            eyeMapping != null -> RawMeteringTarget.EYE
+            currentState.meteringPoint != null -> RawMeteringTarget.INDEPENDENT
+            mode == MeteringMode.AVERAGE -> RawMeteringTarget.CENTER
+            explicitPoint != null -> RawMeteringTarget.TOUCH
+            mode == MeteringMode.SYSTEM_DEFAULT -> RawMeteringTarget.DEFAULT
+            mode == MeteringMode.HIGHLIGHT_PRIORITY && highlightPointInitialized -> RawMeteringTarget.HIGHLIGHT
+            else -> RawMeteringTarget.CENTER
+        }
+        previewRawMeteringRequest = RawMeteringRequest(mode, target)
+        if (mode == MeteringMode.SYSTEM_DEFAULT && target != RawMeteringTarget.EYE && updateHardware) {
+            clearCustomAeRegions(builder)
+        }
+        if (target == RawMeteringTarget.DEFAULT) return
         try {
-            val point = if (mode == MeteringMode.HIGHLIGHT_PRIORITY && highlightPointInitialized) {
-                highlightPointSmoothedX to highlightPointSmoothedY
-            } else {
-                currentState.meteringReferencePoint ?: (0.5f to 0.5f)
-            }
-            val mapping = mapPreviewMeteringPoint(point.first, point.second, pointMeteringViewAspectRatio)
+            val point = when (target) {
+                RawMeteringTarget.HIGHLIGHT -> highlightPointSmoothedX to highlightPointSmoothedY
+                RawMeteringTarget.TOUCH, RawMeteringTarget.INDEPENDENT -> explicitPoint
+                else -> null
+            } ?: (0.5f to 0.5f)
+            val mapping = eyeMapping
+                ?: mapPreviewMeteringPoint(point.first, point.second, pointMeteringViewAspectRatio)
                 ?: return
-            val rect = if (mode == MeteringMode.AVERAGE) {
-                mapping.visibleRegion
-            } else {
-                val fraction = when (mode) {
-                    MeteringMode.SPOT -> SPOT_AE_REGION_FRACTION
-                    MeteringMode.CENTER_WEIGHTED -> CENTER_WEIGHTED_AE_REGION_FRACTION
-                    MeteringMode.HIGHLIGHT_PRIORITY -> HIGHLIGHT_AE_REGION_FRACTION
-                }
-                PreviewMeteringMapper.buildCenteredRegion(mapping, fraction)
+            val rect = when (mode) {
+                MeteringMode.AVERAGE -> if (target == RawMeteringTarget.EYE) {
+                    val visible = mapping.visibleRegion
+                    val left = mapping.centerX - visible.width / 2
+                    val top = mapping.centerY - visible.height / 2
+                    CameraCoordinateRect(left, top, left + visible.width, top + visible.height).intersect(visible)
+                } else mapping.visibleRegion
+                MeteringMode.SPOT -> PreviewMeteringMapper.buildCenteredRegion(mapping, SPOT_AE_REGION_FRACTION)
+                MeteringMode.CENTER_WEIGHTED -> PreviewMeteringMapper.buildCenteredRegion(mapping, CENTER_WEIGHTED_AE_REGION_FRACTION)
+                MeteringMode.HIGHLIGHT_PRIORITY -> PreviewMeteringMapper.buildCenteredRegion(mapping, HIGHLIGHT_AE_REGION_FRACTION)
+                MeteringMode.SYSTEM_DEFAULT -> if (target == RawMeteringTarget.EYE) {
+                    PreviewMeteringMapper.buildCenteredRegion(mapping, CENTER_WEIGHTED_AE_REGION_FRACTION)
+                } else null
             }
-            builder.set(
-                CaptureRequest.CONTROL_AE_REGIONS,
-                arrayOf(MeteringRectangle(rect.toAndroidRect(), MeteringRectangle.METERING_WEIGHT_MAX))
+            val active = mapping.activeArray
+            previewRawMeteringRequest = RawMeteringRequest(
+                mode = mode,
+                target = target,
+                area = rect?.let {
+                    CameraCoordinateRect(it.left - active.left, it.top - active.top,
+                        it.right - active.left, it.bottom - active.top)
+                },
+                centerX = mapping.centerX - active.left,
+                centerY = mapping.centerY - active.top,
+                coordinateWidth = active.width,
+                coordinateHeight = active.height,
             )
+            if (updateHardware && rect != null && maxAeRegions > 0) {
+                builder.set(
+                    CaptureRequest.CONTROL_AE_REGIONS,
+                    arrayOf(MeteringRectangle(rect.toAndroidRect(), MeteringRectangle.METERING_WEIGHT_MAX)),
+                )
+            }
+            if (target == RawMeteringTarget.HIGHLIGHT) {
+                lastSentHighlightPointX = highlightPointSmoothedX
+                lastSentHighlightPointY = highlightPointSmoothedY
+            }
         } catch (e: Exception) {
             PLog.e(TAG, "Failed to apply metering regions", e)
         }
@@ -6205,14 +7282,17 @@ class Camera2Controller(private val context: Context) {
             PreviewMeteringZoomMode.SCALER_CROP_REGION
         }
         val requestedScalerCrop = if (zoomMode == PreviewMeteringZoomMode.SCALER_CROP_REGION) {
-            builder.get(CaptureRequest.SCALER_CROP_REGION)
-                ?: buildCenteredCropRegion(activeRect, _state.value.zoomRatio)
+            builder.get(CaptureRequest.SCALER_CROP_REGION) ?: if (
+                Xiaomi17UltraOpticalZoom.matches(openCameraId) &&
+                Xiaomi17UltraOpticalZoom.hasFocalLengthRequest(builder)
+            ) activeRect else buildCenteredCropRegion(activeRect, _state.value.zoomRatio)
         } else {
             null
         }
+        val opticallyInverted = isFrameOpticallyInverted(0L)
         return PreviewMeteringMapper.mapPoint(
-            normalizedX = normX,
-            normalizedY = normY,
+            normalizedX = if (opticallyInverted) 1f - normX else normX,
+            normalizedY = if (opticallyInverted) 1f - normY else normY,
             activeArray = activeRect.toCameraCoordinateRect(),
             scalerCropRegion = requestedScalerCrop?.toCameraCoordinateRect(),
             zoomMode = zoomMode,
@@ -6234,9 +7314,10 @@ class Camera2Controller(private val context: Context) {
         }
         val currentState = _state.value
         if (!normX.isFinite() || !normY.isFinite() || !viewAspectRatio.isFinite() || viewAspectRatio <= 0f) return
-        if (isCaptureFocusFrozen || currentState.isCapturing || !currentState.supportsPointMetering) return
-        if (previewRequestBuilder == null || currentState.focusPoint == null ||
-            currentState.focusPointSource != FocusPointSource.MANUAL) return
+        if (isCaptureFocusFrozen || currentState.isCapturing || !currentState.canSetMeteringPoint) return
+        if (previewRequestBuilder == null) return
+        if (currentState.isAutoFocus && (currentState.focusPoint == null ||
+                currentState.focusPointSource != FocusPointSource.MANUAL)) return
         val point = normX.coerceIn(0f, 1f) to normY.coerceIn(0f, 1f)
         pointMeteringViewAspectRatio = viewAspectRatio
         _state.value = currentState.copy(meteringPoint = point)
@@ -6270,124 +7351,6 @@ class Camera2Controller(private val context: Context) {
     }
 
     /**
-     * 将色温(Kelvin)转换为 RggbChannelVector
-     *
-     * 先估算光源 RGB，再取倒数作为 RAW Bayer 通道补偿增益。
-     *
-     * @param kelvin 色温值
-     * @return RggbChannelVector 白平衡增益
-     */
-    private fun kelvinToRggbGains(kelvin: Int): RggbChannelVector {
-        val illuminant = kelvinToNormalizedRgb(kelvin)
-        val redGain = 1f / illuminant.red.coerceAtLeast(1e-3f)
-        val greenGain = 1f / illuminant.green.coerceAtLeast(1e-3f)
-        val blueGain = 1f / illuminant.blue.coerceAtLeast(1e-3f)
-        val minGain = minOf(redGain, greenGain, blueGain).coerceAtLeast(1e-3f)
-
-        return RggbChannelVector(
-            (redGain / minGain).coerceIn(1f, 4f),
-            (greenGain / minGain).coerceIn(1f, 4f),
-            (greenGain / minGain).coerceIn(1f, 4f),
-            (blueGain / minGain).coerceIn(1f, 4f)
-        )
-    }
-
-    private fun resolveManualMatrixGains(
-        targetKelvin: Int,
-        anchor: ManualWhiteBalanceAnchor,
-        frozenGains: RggbChannelVector
-    ): RggbChannelVector {
-        if (abs(targetKelvin - anchor.baseTemperature) <= 25) {
-            return frozenGains
-        }
-
-        val baseGains = kelvinToRggbGains(anchor.baseTemperature)
-        val targetGains = kelvinToRggbGains(targetKelvin)
-        return RggbChannelVector(
-            scaleFrozenWhiteBalanceGain(frozenGains.red, targetGains.red, baseGains.red),
-            scaleFrozenWhiteBalanceGain(frozenGains.greenEven, targetGains.greenEven, baseGains.greenEven),
-            scaleFrozenWhiteBalanceGain(frozenGains.greenOdd, targetGains.greenOdd, baseGains.greenOdd),
-            scaleFrozenWhiteBalanceGain(frozenGains.blue, targetGains.blue, baseGains.blue)
-        )
-    }
-
-    private fun scaleFrozenWhiteBalanceGain(
-        frozenGain: Float,
-        targetGain: Float,
-        baseGain: Float
-    ): Float {
-        return (frozenGain * targetGain / baseGain.coerceAtLeast(1e-3f)).coerceAtLeast(1f)
-    }
-
-    private fun estimateKelvinFromRggbGains(gains: RggbChannelVector): Int {
-        val range = resolveAwbTemperatureRange()
-        val lower = range.lower.coerceAtLeast(1000)
-        val upper = range.upper.coerceAtLeast(lower)
-        val targetRed = gains.red.coerceAtLeast(1e-3f)
-        val targetGreen = ((gains.greenEven + gains.greenOdd) / 2f).coerceAtLeast(1e-3f)
-        val targetBlue = gains.blue.coerceAtLeast(1e-3f)
-        var bestKelvin = lower
-        var bestDistance = Double.MAX_VALUE
-
-        var kelvin = lower
-        while (kelvin <= upper) {
-            val candidate = kelvinToRggbGains(kelvin)
-            val candidateGreen = ((candidate.greenEven + candidate.greenOdd) / 2f).coerceAtLeast(1e-3f)
-            val distance =
-                abs(ln((candidate.red / targetRed).toDouble())) +
-                        abs(ln((candidateGreen / targetGreen).toDouble())) * 0.5 +
-                        abs(ln((candidate.blue / targetBlue).toDouble()))
-            if (distance < bestDistance) {
-                bestDistance = distance
-                bestKelvin = kelvin
-            }
-            kelvin += 50
-        }
-
-        return (bestKelvin / 50f).roundToInt() * 50
-    }
-
-    private fun kelvinToNormalizedRgb(kelvin: Int): NormalizedRgb {
-        val temperature = kelvin.coerceIn(1000, 40000) / 100.0f
-
-        var red: Float
-        var green: Float
-        var blue: Float
-
-        // 计算红色分量
-        if (temperature <= 66) {
-            red = 255f
-        } else {
-            red = (329.698727446 * (temperature - 60.0).pow(-0.1332047592)).toFloat()
-            red = red.coerceIn(0f, 255f)
-        }
-
-        // 计算绿色分量
-        if (temperature <= 66) {
-            green = (99.4708025861 * ln(temperature.toDouble()) - 161.1195681661).toFloat()
-        } else {
-            green = (288.1221695283 * (temperature - 60.0).pow(-0.0755148492)).toFloat()
-        }
-        green = green.coerceIn(0f, 255f)
-
-        // 计算蓝色分量
-        if (temperature >= 66) {
-            blue = 255f
-        } else if (temperature <= 19) {
-            blue = 0f
-        } else {
-            blue = (138.5177312231 * ln((temperature - 10).toDouble()) - 305.0447927307).toFloat()
-            blue = blue.coerceIn(0f, 255f)
-        }
-
-        return NormalizedRgb(
-            red = (red / 255f).coerceIn(0f, 1f),
-            green = (green / 255f).coerceIn(0f, 1f),
-            blue = (blue / 255f).coerceIn(0f, 1f)
-        )
-    }
-
-    /**
      * 更新预览
      */
     private fun updatePreview() {
@@ -6401,9 +7364,9 @@ class Camera2Controller(private val context: Context) {
             return
         }
 
-        // The flash sequence owns repeating requests until the still capture is finished.
+        // Flash preparation owns repeating requests until the sequence is finished.
         // Parameter setters may update the preview builder; apply them when restoring preview.
-        if (stillFlashCaptureState != null) return
+        if (stillFlashCaptureState != null || activeMultiFrameTorchWarmupGeneration != 0L) return
 
         // 检查相机和会话是否仍然有效，避免在相机关闭后的回调中调用 setRepeatingRequest。
         val device = cameraDevice
@@ -6416,8 +7379,9 @@ class Camera2Controller(private val context: Context) {
         }
 
         try {
+            applyPhysicalApertureSettings(builder, _state.value)
             applyFrozenCaptureFocus(builder)
-            session.setRepeatingRequest(builder.build(), previewCallback, cameraHandler)
+            submitRegularPreviewRequest(session, builder)
         } catch (e: CameraAccessException) {
             PLog.e(TAG, "Failed to update preview", e)
         } catch (e: IllegalStateException) {
@@ -6446,20 +7410,22 @@ class Camera2Controller(private val context: Context) {
         // 越界变焦不再断流，无需录制期钳制。
         val requestedRatio = sanitizeZoomRatio(ratio)
         val publishRatio = requestedRatio
-        // 变焦手势高频触发：仅当值变化时才发布状态，避免重复复制/发射。
+        // High-frequency zoom gestures: publish state only when the value changes.
         if (publishRatio != _state.value.zoomRatio) {
             _state.value = _state.value.copy(zoomRatio = publishRatio)
         }
+        val requestedState = _state.value
         val builder = previewRequestBuilder ?: return
         val openCameraId = activeOpenCameraId.takeIf { it.isNotEmpty() } ?: return
+        val camera = requestedState.getCurrentCameraInfo()
+        if ((Xiaomi17UltraOpticalZoom.supports(camera) || Xiaomi17UltraOpticalZoom.matches(openCameraId)) &&
+            camera != null && camera.getOpenCameraId() != openCameraId
+        ) return
 
         try {
             val characteristics = resolveZoomRequestCharacteristics(openCameraId)
-            val maxZoom = characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
             val zoomRatioRange = characteristics.readMetadataOrNull(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-            val minZoom = zoomRatioRange?.lower ?: 1f
-            val maxSupportedZoom = zoomRatioRange?.upper ?: maxZoom
-            val clampedRatio = requestedRatio.coerceIn(minZoom, maxSupportedZoom)
+            val clampedRatio = clampZoomRatio(requestedRatio, camera, characteristics, zoomRatioRange)
 
             if (clampedRatio != _state.value.zoomRatio) {
                 _state.value = _state.value.copy(zoomRatio = clampedRatio)
@@ -6470,18 +7436,17 @@ class Camera2Controller(private val context: Context) {
             }
 
             val activeRect = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-            builder.apply {
-                applyZoomRequestSettings(
-                    builder = this,
-                    zoomRatio = clampedRatio,
-                    activeRect = activeRect,
-                    zoomRatioRange = zoomRatioRange,
-                    resetCropAtUnitZoom = true
-                )
-            }
-            if (_state.value.meteringPoint != null) {
-                applyMeteringRegions()
-            }
+            applyZoomRequestSettings(
+                builder = builder,
+                camera = camera,
+                zoomRatio = clampedRatio,
+                activeRect = activeRect,
+                zoomRatioRange = zoomRatioRange,
+                resetCropAtUnitZoom = true
+            )
+            val updateMeteringRegion = _state.value.meteringPoint != null ||
+                previewRawMeteringRequest?.target == RawMeteringTarget.EYE
+            applyMeteringRegions(updateHardware = updateMeteringRegion)
             if (cameraDevice != null && captureSession != null) {
                 updatePreview()
             }
@@ -6533,9 +7498,10 @@ class Camera2Controller(private val context: Context) {
     }
 
     private fun recreateSessionForPhysicalZoomIfNeeded(state: CameraState): Boolean {
-        // 视频会话为纯逻辑输出（见 createPreviewSession），镜头由 CONTROL_ZOOM_RATIO
-        // 选择，不存在需要重绑的物理输出。
+        // VIDEO session is logical-only (see createPreviewSession): lens is
+        // selected by CONTROL_ZOOM_RATIO, so no physical output needs rebinding.
         if (state.captureMode == CaptureMode.VIDEO) return false
+        if (ultraHighResolutionAttempt != null) return false
         val desiredPhysicalCameraId = resolveOutputPhysicalCameraId(state)
         if (desiredPhysicalCameraId == activeOutputPhysicalCameraId) return false
         if (cameraDevice == null || previewSurface == null) return false
@@ -6564,11 +7530,12 @@ class Camera2Controller(private val context: Context) {
         )
 
         activeOutputPhysicalCameraId = desiredPhysicalCameraId
+        switchWhiteBalanceOutput(desiredPhysicalCameraId ?: getActiveOpenCameraId())
         refreshActiveFocusLimit()
         refreshHyperfocalFocusDistanceIfEnabled(updatePreview = false)
         safeCloseCaptureSession(captureSession, "physical zoom output changed")
         captureSession = null
-        _enginePreviewSource.value = null
+        clearEnginePreviewSession()
         createPreviewSession(openGeneration = cameraOpenGeneration)
         return true
     }
@@ -6810,12 +7777,12 @@ class Camera2Controller(private val context: Context) {
         focusLockedReferenceDistance = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f
     }
 
-    private fun restoreContinuousAf() {
+    private fun restoreContinuousAf(preserveMeteringPoint: Boolean = false) {
         if (isCaptureFocusFrozen) {
             PLog.d(TAG, "Continuous AF restore deferred while multi-frame focus is frozen")
             return
         }
-        clearPointFocusState()
+        clearPointFocusState(preserveMeteringPoint)
         previewRequestBuilder?.apply {
             // 解锁触屏 AF 不能改变用户选择的手动对焦模式。
             applyFocusSettings(this, _state.value)
@@ -6835,8 +7802,8 @@ class Camera2Controller(private val context: Context) {
         restoreContinuousAf()
     }
 
-    private fun clearPointFocusState() {
-        pointMeteringViewAspectRatio = null
+    private fun clearPointFocusState(preserveMeteringPoint: Boolean = false) {
+        if (!preserveMeteringPoint) pointMeteringViewAspectRatio = null
         isFocusLockedWaitingForSceneChange = false
         sceneChangeFrameCount = 0
         focusLockedReferenceIso = 0
@@ -6844,14 +7811,17 @@ class Camera2Controller(private val context: Context) {
         focusLockedReferenceDistance = 0f
         focusLockSettleFrames = 0
         eyeTargetLastSeenElapsedMs = 0L
+        previewEyeMeteringRequest = null
         _state.value = _state.value.copy(
             focusPoint = null,
-            meteringPoint = null,
+            meteringPoint = _state.value.meteringPoint.takeIf { preserveMeteringPoint },
+            eyeMeteringPoint = null,
             focusPointSource = FocusPointSource.MANUAL,
             isFocusLocked = false,
             isFocusing = false,
             focusSuccess = null
         )
+        refreshUnavailableEyeMetering()
     }
 
     /**
@@ -6929,7 +7899,9 @@ class Camera2Controller(private val context: Context) {
             return
         }
         if (!_state.value.isAutoFocus) {
-            PLog.d(TAG, "Ignoring point-focus AF trigger while manual focus is active: source=$source")
+            if (source == FocusPointSource.MANUAL && !lockFocus && !preserveMeteringPoint && triggerFocus) {
+                moveMeteringPoint(normX, normY, previewViewAspectRatio ?: _state.value.getPreviewAspectRatio())
+            }
             return
         }
         if (
@@ -6953,25 +7925,28 @@ class Camera2Controller(private val context: Context) {
         // 重置场景变化检测状态（新的对焦覆盖旧的）
         isFocusLockedWaitingForSceneChange = false
         sceneChangeFrameCount = 0
-        if (source == FocusPointSource.MANUAL) {
-            eyeTargetLastSeenElapsedMs = 0L
-        } else {
-            eyeTargetLastSeenElapsedMs = SystemClock.elapsedRealtime()
-        }
 
         try {
             val builder = previewRequestBuilder ?: return
+            val previousEyeAfRegions = if (source == FocusPointSource.EYE && maxAfRegions > 0) {
+                builder.get(CaptureRequest.CONTROL_AF_REGIONS)
+            } else null
             val normalizedX = normX.coerceIn(0f, 1f)
             val normalizedY = normY.coerceIn(0f, 1f)
             val mapping = mapPreviewMeteringPoint(normalizedX, normalizedY, previewViewAspectRatio) ?: return
-            if (source == FocusPointSource.MANUAL && !preserveMeteringPoint) {
-                pointMeteringViewAspectRatio = previewViewAspectRatio
+            if (source == FocusPointSource.MANUAL) {
+                eyeTargetLastSeenElapsedMs = 0L
+                previewEyeMeteringRequest = null
+                if (!preserveMeteringPoint) pointMeteringViewAspectRatio = previewViewAspectRatio
             }
 
             // 存储UI坐标用于显示对焦框
             _state.value = _state.value.copy(
                 focusPoint = Pair(normalizedX, normalizedY),
-                meteringPoint = if (preserveMeteringPoint) _state.value.meteringPoint else null,
+                meteringPoint = if (preserveMeteringPoint || source == FocusPointSource.EYE) {
+                    _state.value.meteringPoint
+                } else null,
+                eyeMeteringPoint = _state.value.eyeMeteringPoint.takeIf { source == FocusPointSource.EYE },
                 focusPointSource = source,
                 isFocusLocked = lockFocus,
                 isFocusing = triggerFocus,
@@ -7001,8 +7976,9 @@ class Camera2Controller(private val context: Context) {
             if (maxAfRegions > 0) {
                 builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(afRegion))
             }
-            // 人眼跟踪只接管 AF，不移动用户当前的测光区域。
-            if (source == FocusPointSource.MANUAL && !preserveMeteringPoint) {
+            if (source == FocusPointSource.MANUAL &&
+                (!preserveMeteringPoint || previewRawMeteringRequest?.target == RawMeteringTarget.EYE)
+            ) {
                 applyMeteringRegions()
             }
             val afMode = CaptureRequest.CONTROL_AF_MODE_AUTO
@@ -7011,6 +7987,9 @@ class Camera2Controller(private val context: Context) {
                 updatePreview()
             } else if (!submitOneShotAfTrigger(afMode, "point focus")) {
                 PLog.w(TAG, "Unable to submit point-focus AF trigger")
+                if (source == FocusPointSource.EYE) {
+                    if (maxAfRegions > 0) builder.set(CaptureRequest.CONTROL_AF_REGIONS, previousEyeAfRegions)
+                }
                 _state.value = _state.value.copy(isFocusing = false, focusSuccess = false)
             }
 
@@ -7022,28 +8001,46 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
-    /**
-     * 更新人眼跟踪框的位置，但不重复触发一次 AF 扫描。
-     * 实际的 AF 触发由调用方根据目标位移和节流策略决定。
-     */
-    fun updateEyeFocusTarget(normX: Float, normY: Float) {
+    /** 更新已确认的人眼测光位置，AF 扫描仍由调用方节流。 */
+    fun updateEyeFocusTarget(normX: Float, normY: Float, previewViewAspectRatio: Float? = null) {
         val handler = cameraHandler
         if (handler != null && Looper.myLooper() != handler.looper) {
-            handler.post { updateEyeFocusTarget(normX, normY) }
+            handler.post { updateEyeFocusTarget(normX, normY, previewViewAspectRatio) }
             return
         }
         if (!normX.isFinite() || !normY.isFinite()) return
         val currentState = _state.value
-        if (!currentState.isAutoFocus) return
+        if (!currentState.isAutoFocus || currentState.isCapturing || isCaptureFocusFrozen) return
         if (currentState.focusPoint != null && currentState.focusPointSource == FocusPointSource.MANUAL) {
             return
         }
         eyeTargetLastSeenElapsedMs = SystemClock.elapsedRealtime()
+        val point = normX.coerceIn(0f, 1f) to normY.coerceIn(0f, 1f)
         _state.value = currentState.copy(
-            focusPoint = Pair(normX.coerceIn(0f, 1f), normY.coerceIn(0f, 1f)),
+            focusPoint = point,
             focusPointSource = FocusPointSource.EYE,
             isFocusLocked = false,
         )
+        val builder = previewRequestBuilder ?: return
+        val aspect = previewViewAspectRatio?.takeIf { it.isFinite() && it > 0f } ?: currentState.getPreviewAspectRatio()
+        val previous = currentEyeMeteringRequest()
+        if (previous != null && currentState.eyeMeteringPoint == previous.viewPoint &&
+            previous.viewAspectRatio == aspect &&
+            hypot(point.first - previous.viewPoint.first, point.second - previous.viewPoint.second) < EYE_METERING_MOVE_THRESHOLD
+        ) {
+            return
+        }
+        val mapping = mapPreviewMeteringPoint(point.first, point.second, aspect) ?: return
+        previewEyeMeteringRequest = PreviewEyeMeteringRequest(
+            builder = builder,
+            scalerCrop = builder.get(CaptureRequest.SCALER_CROP_REGION)?.let(::Rect),
+            zoomRatio = builder.get(CaptureRequest.CONTROL_ZOOM_RATIO),
+            viewPoint = point,
+            viewAspectRatio = aspect,
+            mapping = mapping,
+        )
+        applyMeteringRegions()
+        updatePreview()
     }
 
     fun cancelEyeFocus(reason: String) {
@@ -7055,19 +8052,21 @@ class Camera2Controller(private val context: Context) {
         if (_state.value.focusPointSource != FocusPointSource.EYE) return
         PLog.d(TAG, "Cancel eye focus: $reason")
         if (isCaptureFocusFrozen || !_state.value.supportsPointAutoFocus) {
-            clearPointFocusState()
+            val wasEyeMetering = previewRawMeteringRequest?.target == RawMeteringTarget.EYE
+            clearPointFocusState(preserveMeteringPoint = true)
+            if (wasEyeMetering && !isCaptureFocusFrozen) updatePreview()
             return
         }
         if (_state.value.isAutoFocus) {
-            restoreContinuousAf()
+            restoreContinuousAf(preserveMeteringPoint = true)
         } else {
+            clearPointFocusState(preserveMeteringPoint = true)
             previewRequestBuilder?.apply {
                 clearCustomAfRegions(this)
                 applyFocusSettings(this, _state.value)
                 applyMeteringRegions()
                 updatePreview()
             }
-            clearPointFocusState()
         }
     }
 
@@ -7092,42 +8091,69 @@ class Camera2Controller(private val context: Context) {
     fun setLutEnabled(enabled: Boolean) {
         if (_state.value.lutEnabled == enabled) return
         _state.value = _state.value.copy(lutEnabled = enabled)
-        createPreviewSession()
     }
 
     fun setLogLutActive(isLogLut: Boolean) {
         if (_state.value.isLogLutActive == isLogLut) return
         _state.value = _state.value.copy(isLogLutActive = isLogLut)
-        createPreviewSession()
     }
 
-    fun setCaptureMode(mode: CaptureMode) {
-        if (_state.value.captureMode == mode ||
-            _state.value.videoRecordingState.isRecording ||
-            _state.value.videoRecordingState.isProcessing
+    fun setCaptureMode(
+        mode: CaptureMode,
+        ultraHighResolution: Boolean? = null,
+        virtualAperture: Float? = null,
+    ) {
+        val state = _state.value
+        // Preference updates only select the base Camera2 mode. They leave an active Ultra HD mode intact.
+        val enableUltraHighResolution = mode == CaptureMode.PHOTO &&
+            (ultraHighResolution ?: state.ultraHighResolutionEnabled)
+        val baseModeChanged = state.captureMode != mode
+        val ultraModeChanged = state.ultraHighResolutionEnabled != enableUltraHighResolution
+        val apertureEnabled = virtualAperture?.let { it > 0f }
+        val apertureValue = virtualAperture?.takeIf { it > 0f }
+        val apertureChanged = (apertureEnabled != null && apertureEnabled != state.isVirtualApertureEnabled) ||
+            (apertureValue != null && apertureValue != state.virtualAperture)
+        if ((!baseModeChanged && !ultraModeChanged && !apertureChanged) ||
+            state.videoRecordingState.isRecording || state.videoRecordingState.isProcessing
         ) {
             return
         }
         _state.update { current ->
-            current.copy(
+            val withAperture = current.copy(
+                isVirtualApertureEnabled = apertureEnabled ?: current.isVirtualApertureEnabled,
+                virtualAperture = apertureValue ?: current.virtualAperture,
+            )
+            if (!baseModeChanged && !ultraModeChanged) return@update withAperture
+
+            withAperture.copy(
                 captureMode = mode,
+                ultraHighResolutionEnabled = enableUltraHighResolution,
                 videoConfig = if (mode == CaptureMode.VIDEO) current.videoConfig
                     else current.videoConfig.copy(logProfile = VideoLogProfile.OFF),
                 countdownValue = 0,
                 isCapturingLivePhoto = false,
+                isPreviewActive = if (ultraModeChanged) false else current.isPreviewActive,
+                previewFirstFrameTimestampNs = if (ultraModeChanged) null else current.previewFirstFrameTimestampNs,
             ).let { next ->
-                if (mode == CaptureMode.VIDEO) {
-                    next.copy(shutterSpeed = coerceManualShutterSpeed(next, next.shutterSpeed))
-                } else next
+                when {
+                    mode == CaptureMode.VIDEO ->
+                        next.copy(shutterSpeed = coerceManualShutterSpeed(next, next.shutterSpeed))
+                    baseModeChanged && mode == CaptureMode.PORTRAIT ->
+                        next.withPortraitDefaultLens(
+                            current.getCurrentCameraInfo()?.lensFacing ?: CameraCharacteristics.LENS_FACING_BACK
+                        )
+                    else -> next
+                }
             }
         }
+        if (!baseModeChanged) return
         if (mode == CaptureMode.VIDEO) {
             livePhotoRecorder.stopRecording()
             refreshVideoCapabilities()
         } else {
             stopVideoRecordingTicker()
-            _state.value = _state.value.copy(videoRecordingState = VideoRecordingState())
-            if (_state.value.useLivePhoto) {
+            _state.update { it.copy(videoRecordingState = VideoRecordingState()) }
+            if (_state.value.isLivePhotoEnabled) {
                 livePhotoRecorder.startRecording()
             }
         }
@@ -7141,7 +8167,7 @@ class Camera2Controller(private val context: Context) {
     }
 
     fun setVideoFps(fps: VideoFpsPreset) {
-        _state.update { it.copy(videoConfig = it.videoConfig.copy(fps = fps)) }
+        _state.update { it.copy(videoConfig = it.videoConfig.copy(fps = fps)).withAperturePriorityShutterLimit() }
         refreshVideoCapabilities()
         previewRequestBuilder?.apply {
             applyBaseCameraSettings(this, isCapture = false)
@@ -7283,7 +8309,44 @@ class Camera2Controller(private val context: Context) {
         realtimeStabilizationCoordinator.setExternalLensStabilizationConfig(config)
     }
 
+    private fun recordOpticalFrameInversion(
+        result: CaptureResult,
+        physicalResult: CaptureResult?,
+        inverted: Boolean,
+    ) {
+        if (!inverted && !hasOpticalInversionHistory) return
+        val logicalTimestamp = result.get(CaptureResult.SENSOR_TIMESTAMP)
+            ?.takeIf { it > 0L }
+        val physicalTimestamp = physicalResult?.get(CaptureResult.SENSOR_TIMESTAMP)
+            ?.takeIf { it > 0L }
+        synchronized(opticalFrameInversions) {
+            // ImageReader can carry the physical timestamp. Logical output uses the logical one.
+            logicalTimestamp?.let { opticalFrameInversions[it] = inverted }
+            physicalTimestamp?.let { opticalFrameInversions[it] = inverted }
+            while (opticalFrameInversions.size > OPTICAL_FRAME_HISTORY) {
+                opticalFrameInversions.pollFirstEntry()
+            }
+            hasOpticalInversionHistory = opticalFrameInversions.isNotEmpty()
+        }
+    }
+
+    fun isFrameOpticallyInverted(timestampNs: Long): Boolean {
+        if (timestampNs > 0L && hasOpticalInversionHistory) {
+            // OES and ordinary YUV can be delivered before their CaptureResult. The nearest
+            // previous result preserves orientation until the HAL reports a different source.
+            return synchronized(opticalFrameInversions) {
+                opticalFrameInversions.floorEntry(timestampNs)?.value ?: false
+            }
+        }
+        return realtimeStabilizationCoordinator.externalLensStabilizationConfig
+            .isInvertedFor(activeOpticalCameraId)
+    }
+
     fun setPhotoPreviewStabilizationEnabled(enabled: Boolean) {
+        if (_state.value.ultraHighResolutionEnabled) {
+            _state.update { it.copy(photoPreviewStabilizationEnabled = enabled) }
+            return
+        }
         if (enabled && cameraDevice != null &&
             !realtimeStabilizationCoordinator.isCurrentCameraSupported
         ) {
@@ -7300,7 +8363,7 @@ class Camera2Controller(private val context: Context) {
         }
         if (_state.value.photoPreviewStabilizationEnabled == enabled) return
         _state.value = _state.value.copy(photoPreviewStabilizationEnabled = enabled)
-        if (_state.value.captureMode == CaptureMode.PHOTO &&
+        if (_state.value.captureMode.isPhoto &&
             cameraDevice != null && previewSurface != null
         ) {
             createPreviewSession(openGeneration = cameraOpenGeneration)
@@ -7432,6 +8495,7 @@ class Camera2Controller(private val context: Context) {
             sensorOrientationDegrees = _state.value.getCurrentCameraInfo()?.sensorOrientation
                 ?: cachedSensorOrientation,
             orientationHintDegrees = resolveDedicatedVideoOrientationHintDegrees(orientationOffsetDegrees),
+            isFrameOpticallyInverted = ::isFrameOpticallyInverted,
             flipEncodedFrame = shouldFlipEncodedFrame,
             inputMode = _state.value.videoConfig.effectiveInputMode,
             enhancedStabilization = useEnhancedStabilization,
@@ -7499,7 +8563,7 @@ class Camera2Controller(private val context: Context) {
     private fun shouldUseAlgorithmicStabilization(): Boolean {
         val state = _state.value
         return when (state.captureMode) {
-            CaptureMode.PHOTO -> state.photoPreviewStabilizationEnabled &&
+            CaptureMode.PHOTO, CaptureMode.PORTRAIT -> state.isPhotoPreviewStabilizationEnabled &&
                 realtimeStabilizationCoordinator.isCurrentCameraSupported
             CaptureMode.VIDEO -> shouldUseVideoEnhancedStabilization()
         }
@@ -7535,6 +8599,9 @@ class Camera2Controller(private val context: Context) {
             else -> VideoStabilizationMode.OFF
         }
     }
+
+    internal fun captureVideoFrame(onCaptured: (VideoFrameSnapshot) -> Unit): Boolean =
+        videoRecorder.requestFrameSnapshot(onCaptured)
 
     fun pauseVideoRecording() {
         if (!_state.value.videoRecordingState.isRecording || _state.value.videoRecordingState.isPaused) return
@@ -7601,13 +8668,16 @@ class Camera2Controller(private val context: Context) {
         val videoTarget = videoRecorder.cameraInputSurface
         if (includeVideoSurface && videoTarget == null) return false
         return try {
-            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+            val defaultAperture = builder.get(CaptureRequest.LENS_APERTURE)
+            builder.apply {
                 addTarget(previewTarget)
                 if (includeVideoSurface) videoTarget?.let(::addTarget)
                 applyBaseCameraSettings(this, isCapture = false)
             }
             session.setRepeatingRequest(builder.build(), previewCallback, cameraHandler)
             previewRequestBuilder = builder
+            defaultPreviewAperture = defaultAperture
             true
         } catch (error: Exception) {
             PLog.e(TAG, "Failed to update OES recording target", error)
@@ -7646,19 +8716,39 @@ class Camera2Controller(private val context: Context) {
         _state.value = _state.value.copy(countdownValue = value)
     }
 
-    /**
-     * 设置是否显示网格线
-     */
-    fun setShowGrid(show: Boolean) {
-        _state.value = _state.value.copy(showGrid = show)
+    fun setGridOverlay(visible: Boolean, style: GridStyle) {
+        _state.update { it.copy(showGrid = visible, gridStyle = style) }
     }
 
-    fun setGridStyle(style: GridStyle) {
-        _state.value = _state.value.copy(gridStyle = style)
+    internal fun setRawPreviewLevelOverrides(overrides: Map<String, RawPreviewLevelOverrides>) {
+        rawPreviewLevelOverrides = overrides
     }
 
     fun setRawCfaCorrectionModes(modes: Map<String, String>) {
-        _state.value = _state.value.copy(rawCfaCorrectionModes = modes.toMap())
+        val previous = _state.value
+        val state = previous.copy(rawCfaCorrectionModes = modes.toMap())
+        _state.value = state
+        val wasQuadBayer = rawPreviewCfaOverride(previous)?.let(RawMetadata::isQuadBayer) == true
+        val isQuadBayer = rawPreviewCfaOverride(state)?.let(RawMetadata::isQuadBayer) == true
+        if (!state.isProfessionalMode || requestedRawPreviewStream != RawPreviewStream.RAW ||
+            !wasQuadBayer || isQuadBayer
+        ) return
+        val handler = cameraHandler ?: return
+        handler.post(object : Runnable {
+            override fun run() {
+                val current = _state.value
+                if (current.currentCameraId != state.currentCameraId || !current.isProfessionalMode ||
+                    requestedRawPreviewStream != RawPreviewStream.RAW ||
+                    rawPreviewReader != null || cameraDevice == null || previewSurface == null ||
+                    rawPreviewCfaOverride(current)?.let(RawMetadata::isQuadBayer) == true
+                ) return
+                if (current.isCapturing || photoCaptures.isNotEmpty()) {
+                    handler.postDelayed(this, RAW_PREVIEW_FALLBACK_RETRY_MS)
+                } else {
+                    createPreviewSession(openGeneration = cameraOpenGeneration)
+                }
+            }
+        })
     }
 
     fun setMultiFrameOutputScale(outputScale: Float?) {
@@ -7670,7 +8760,7 @@ class Camera2Controller(private val context: Context) {
     }
 
     fun setUseMultipleExposure(useMultipleExposure: Boolean) {
-        _state.value = _state.value.copy(useMultipleExposure = useMultipleExposure)
+        _state.update { it.copy(useMultipleExposure = useMultipleExposure) }
     }
 
     fun onHdrBracketFramesCollected() {
@@ -7686,23 +8776,34 @@ class Camera2Controller(private val context: Context) {
         )
     }
 
+    internal fun setRawTuningFrameCounts(configuration: RawTuningConfiguration) {
+        _state.update { it.withRawTuningFrameCounts(configuration) }
+    }
+
+    private fun CameraState.withRawTuningFrameCounts(configuration: RawTuningConfiguration): CameraState {
+        val common = configuration.settingsForLens(null)
+        val bundledLenses = RawTuningConfiguration.bundled.lenses
+        val scopeKeys = bundledLenses.keys + configuration.lenses.keys
+        fun effectiveFrameCount(key: String, field: (RawTuningOverride) -> Int?): Int? =
+            configuration.lenses[key]?.let(field) ?: bundledLenses[key]?.let(field)
+        return copy(
+            hdrPlusFrameCount = common.hdrPlusFrameCount,
+            ultraHighResolutionFrameCount = common.ultraHighResolutionFrameCount,
+            hdrPlusFrameCountsByCameraId = scopeKeys.mapNotNull { key ->
+                effectiveFrameCount(key, RawTuningOverride::hdrPlusFrameCount)?.let { key to it }
+            }.toMap(),
+            ultraHighResolutionFrameCountsByCameraId = scopeKeys.mapNotNull { key ->
+                effectiveFrameCount(key, RawTuningOverride::ultraHighResolutionFrameCount)?.let { key to it }
+            }.toMap(),
+        )
+    }
+
     fun setHdrPlusMergeMode(mode: MgcRawMaxMode) {
         val currentState = _state.value
         _state.value = currentState.copy(
             hdrPlusMergeMode = mode,
             hdrPlusBracketExposureEnabled = currentState.hdrPlusBracketExposureEnabled &&
                 mode.supportsBracketExposure,
-        )
-    }
-
-    fun setHdrPlusFrameCount(frameCount: Int) {
-        val currentState = _state.value
-        _state.value = _state.value.copy(
-            hdrPlusFrameCount = MultiFrameConfig.normalizeHdrPlusFrameCount(
-                frameCount,
-                bracketExposureEnabled = currentState.hdrPlusMergeMode.supportsBracketExposure &&
-                    currentState.hdrPlusBracketExposureEnabled,
-            ),
         )
     }
 
@@ -7715,10 +8816,6 @@ class Camera2Controller(private val context: Context) {
         val bracketExposureEnabled = enabled && currentState.hdrPlusMergeMode.supportsBracketExposure
         _state.value = currentState.copy(
             hdrPlusBracketExposureEnabled = bracketExposureEnabled,
-            hdrPlusFrameCount = MultiFrameConfig.normalizeHdrPlusFrameCount(
-                currentState.hdrPlusFrameCount,
-                bracketExposureEnabled = bracketExposureEnabled,
-            ),
         )
     }
 
@@ -7773,7 +8870,7 @@ class Camera2Controller(private val context: Context) {
         try {
             builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
-            session.capture(builder.build(), previewCallback, cameraHandler)
+            session.capture(buildRawMeteredRequest(builder), previewCallback, cameraHandler)
             submitted = true
         } catch (e: Exception) {
             PLog.e(TAG, "Failed to submit one-shot AF trigger for $reason", e)
@@ -7783,7 +8880,7 @@ class Camera2Controller(private val context: Context) {
 
         if (submitted) {
             try {
-                session.setRepeatingRequest(builder.build(), previewCallback, cameraHandler)
+                submitRegularPreviewRequest(session, builder)
             } catch (e: Exception) {
                 // The one-shot request is already queued and its callback can still complete the lock.
                 PLog.w(TAG, "Unable to resume IDLE repeating request after $reason AF trigger", e)
@@ -7796,15 +8893,14 @@ class Camera2Controller(private val context: Context) {
         device: CameraDevice,
         reader: ImageReader,
         baseExposureResult: CaptureResult?,
+        currentState: CameraState,
     ) {
-        val currentState = _state.value
         val useMultiFrameTorch = shouldUseMultiFrameTorch(currentState)
         val needsPrecapture =
             isFlashSupported &&
             isAePrecaptureSupported() &&
             currentState.flashMode == CameraMetadata.FLASH_MODE_SINGLE &&
-            currentState.isIsoAuto &&
-            currentState.isShutterSpeedAuto &&
+            usesCameraAutoExposure(currentState) &&
             resolveStillFlashAeMode() != CaptureRequest.CONTROL_AE_MODE_OFF
 
         if (useMultiFrameTorch) {
@@ -7829,31 +8925,158 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
+    private fun canUseRawZsl(state: CameraState): Boolean =
+        ultraHighResolutionAttempt == null && state.isProfessionalMode &&
+            state.flashMode == CameraMetadata.FLASH_MODE_OFF &&
+            !state.isHdrPlusBracketExposureEnabled &&
+            !shouldApplyRawMinShutterLimit(state) &&
+            (usesCameraAutoExposure(state) || coercePreviewExposureTime(state) == state.shutterSpeed)
+
+    private fun takeRawZslFrames(
+        state: CameraState,
+        reader: ImageReader,
+        shutterElapsedNs: Long,
+    ): List<RawZslFrameCache.Frame> {
+        if (reader !== rawPreviewReader || !canUseRawZsl(state) ||
+            state.isFocusing || previewUpdateScheduled.get()
+        ) return emptyList()
+        val repeatingRequest = rawZslRepeatingRequest ?: return emptyList()
+        val frameCount = state.activeMultiFrameCount
+        // Auto-exposure Live Photo keeps its existing AE mode throughout capture.
+        val canTopUp = supportsManualSensorExposure && (!state.isLivePhotoEnabled || !usesCameraAutoExposure(state))
+        val eligible = { frame: RawZslFrameCache.Frame ->
+            frame.result.request === repeatingRequest && frame.cameraId == rawZslCameraId &&
+                matchesRawZslCapture(frame, state)
+        }
+        return rawZslCache.takeLatest(
+            nowElapsedNs = SystemClock.elapsedRealtimeNanos(),
+            frameLimit = frameCount,
+            minimumCount = if (canTopUp) 1 else frameCount,
+            isAnchor = { isRawZslFrameFresh(it, shutterElapsedNs) && eligible(it) },
+            isCompatible = { anchor, prior -> eligible(prior) && matchesRawZslStack(anchor, prior) },
+        )
+    }
+
+    private fun matchesRawZslStack(anchor: RawZslFrameCache.Frame, frame: RawZslFrameCache.Frame): Boolean {
+        val reference = anchor.sourceResult
+        val candidate = frame.sourceResult
+        return candidate.get(CaptureResult.SENSOR_EXPOSURE_TIME) == reference.get(CaptureResult.SENSOR_EXPOSURE_TIME) &&
+            candidate.get(CaptureResult.SENSOR_SENSITIVITY) == reference.get(CaptureResult.SENSOR_SENSITIVITY) &&
+            candidate.get(CaptureResult.LENS_APERTURE) == reference.get(CaptureResult.LENS_APERTURE) &&
+            candidate.get(CaptureResult.LENS_FOCUS_DISTANCE) == reference.get(CaptureResult.LENS_FOCUS_DISTANCE) &&
+            candidate.get(CaptureResult.SCALER_CROP_REGION) == reference.get(CaptureResult.SCALER_CROP_REGION) &&
+            candidate.get(CaptureResult.CONTROL_ZOOM_RATIO) == reference.get(CaptureResult.CONTROL_ZOOM_RATIO)
+    }
+
+    private fun isRawZslFrameFresh(frame: RawZslFrameCache.Frame, shutterElapsedNs: Long): Boolean {
+        // The result's sensor clock can be compared with the shutter only on REALTIME devices.
+        val frameElapsedNs = if (
+            frame.sensorTimestampSource == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+        ) frame.timestampNs else frame.arrivedElapsedNs
+        return shutterElapsedNs - frameElapsedNs in 0L until rawZslCache.maxAgeNs
+    }
+
+    private fun matchesRawZslCapture(frame: RawZslFrameCache.Frame, state: CameraState): Boolean {
+        val request = frame.result.request
+        val result = frame.sourceResult
+        val exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return false
+        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: return false
+        if (exposureNs !in 1L until rawZslCache.maxAgeNs || iso <= 0 ||
+            request.get(CaptureRequest.FLASH_MODE) != CaptureRequest.FLASH_MODE_OFF ||
+            result.get(CaptureResult.LENS_STATE) == CaptureResult.LENS_STATE_MOVING
+        ) return false
+        when (result.get(CaptureResult.FLASH_STATE) ?: frame.result.get(CaptureResult.FLASH_STATE)) {
+            CaptureResult.FLASH_STATE_FIRED, CaptureResult.FLASH_STATE_PARTIAL -> return false
+        }
+        when (result.get(CaptureResult.CONTROL_AF_STATE) ?: frame.result.get(CaptureResult.CONTROL_AF_STATE)) {
+            CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN,
+            CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN,
+            CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED,
+            CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED -> return false
+        }
+        if (!usesCameraAutoExposure(state)) {
+            return request.get(CaptureRequest.CONTROL_AE_MODE) == CaptureRequest.CONTROL_AE_MODE_OFF &&
+                request.get(CaptureRequest.SENSOR_SENSITIVITY) == state.iso &&
+                request.get(CaptureRequest.SENSOR_EXPOSURE_TIME) == state.shutterSpeed
+        }
+        when (result.get(CaptureResult.CONTROL_AE_STATE) ?: frame.result.get(CaptureResult.CONTROL_AE_STATE)) {
+            CaptureResult.CONTROL_AE_STATE_SEARCHING,
+            CaptureResult.CONTROL_AE_STATE_PRECAPTURE,
+            CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED -> return false
+        }
+        val compensation = request.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION) ?: 0
+        return request.get(CaptureRequest.CONTROL_AE_MODE) == resolveSupportedAeMode(CaptureRequest.CONTROL_AE_MODE_ON) &&
+            compensation == state.exposureCompensation
+    }
+
     /**
      * 拍照
      */
-    fun capture(onAccepted: ((Long) -> Unit)? = null) {
+    internal fun capture(
+        cameraId: String,
+        rawTuningConfiguration: RawTuningConfiguration,
+        photoCaptureOptions: PhotoCaptureOptions,
+        onAccepted: ((Long) -> Unit)? = null,
+    ) {
+        val shutterElapsedNs = SystemClock.elapsedRealtimeNanos()
         val handler = cameraHandler
         if (handler != null && Looper.myLooper() != handler.looper) {
             handler.post {
-                capture(onAccepted)
+                captureAt(shutterElapsedNs, cameraId, rawTuningConfiguration, photoCaptureOptions, onAccepted)
             }
             return
         }
-        if (_state.value.captureMode != CaptureMode.PHOTO) return
-        if (_state.value.isCapturing) {
+        captureAt(shutterElapsedNs, cameraId, rawTuningConfiguration, photoCaptureOptions, onAccepted)
+    }
+
+    private fun captureAt(
+        shutterElapsedNs: Long,
+        cameraId: String,
+        rawTuningConfiguration: RawTuningConfiguration,
+        photoCaptureOptions: PhotoCaptureOptions,
+        onAccepted: ((Long) -> Unit)?,
+    ) {
+        val currentState = _state.value
+        if (currentState.currentCameraId != cameraId) return
+        val state = currentState.withRawTuningFrameCounts(rawTuningConfiguration)
+        if (!state.captureMode.isPhoto) return
+        if (state.ultraHighResolutionEnabled != (ultraHighResolutionAttempt != null)) return
+        ultraHighResolutionAttempt?.let { attempt ->
+            if (state.currentCameraId != attempt.cameraId) return
+            if (!state.ultraHighResolutionEnabled || !state.isPreviewActive || photoCaptures.isNotEmpty()) return
+            if (acquiredUltraHighResolutionStills.get() + state.activeMultiFrameCount >
+                MultiFrameConfig.MAX_ULTRA_HIGH_RESOLUTION_FRAME_COUNT
+            ) return
+        }
+        if (state.isCapturing) {
             PLog.d(TAG, "Ignoring capture request while a capture is already active")
             return
         }
         val device = cameraDevice ?: return
         val reader = imageReader ?: return
         if (captureSession == null) return
-        val shot = reservePhotoCapture(_state.value, reader) ?: return
+        val cachedFrames = ArrayDeque(takeRawZslFrames(state, reader, shutterElapsedNs))
+        val cachedLivePhotoCapture = if (state.isLivePhotoEnabled) {
+            cachedFrames.peekLast()?.let { livePhotoRecorder.snapshotAt(it.timestampNs / 1_000L) }
+        } else null
+        if (state.isLivePhotoEnabled && cachedLivePhotoCapture == null) {
+            cachedFrames.forEach(RawZslFrameCache.Frame::close)
+            cachedFrames.clear()
+        }
+        if (cachedFrames.isEmpty()) clearRawZslFrames()
+        val shot = reservePhotoCapture(state, reader, photoCaptureOptions, cachedFrames = cachedFrames)
+        if (shot == null) {
+            cachedFrames.forEach(RawZslFrameCache.Frame::close)
+            cachedLivePhotoCapture?.let(livePhotoRecorder::cancelCapture)
+            return
+        }
         activePhotoCapture = shot
+        shot.livePhotoCapture = cachedLivePhotoCapture
         _state.update { it.copy(isCapturing = true, photoCaptureProgress = null) }
         try {
             onAccepted?.invoke(shot.id)
         } catch (e: Exception) {
+            cachedFrames.forEach(RawZslFrameCache.Frame::close)
             failPhotoCapture(shot, "capture acceptance callback failed")
             finishPhotoCaptureSequence(shot, successful = false)
             PLog.e(TAG, "Capture acceptance callback failed", e)
@@ -7861,34 +9084,58 @@ class Camera2Controller(private val context: Context) {
         }
 
         try {
-            livePhotoVideoStartTimestampUs = null
-            if (_state.value.useLivePhoto) {
-                snapshotLivePhoto()
+            if (state.isLivePhotoEnabled && cachedLivePhotoCapture == null) {
+                shot.livePhotoCapture = livePhotoRecorder.snapshot()
+            }
+
+            if (!state.isLivePhotoEnabled) {
+                // 播放快门音效
+                onPlayShutterSound?.invoke()
+            }
+
+            val anchor = cachedFrames.peekLast()
+            if (anchor != null) {
+                rawZslCache.discardThrough(anchor.timestampNs)
+                shot.rawZslAnchorTimestampNs = anchor.timestampNs
+                while (!shot.failed) {
+                    val frame = cachedFrames.pollFirst() ?: break
+                    // The regular capture path now owns this frame's lease.
+                    processAndTriggerCapture(frame.image, frame.result, shot, fromRawZsl = true)
+                }
+                shot.cachedAnchorInfo = shot.frames[anchor.timestampNs]?.captureInfo
+                if (shot.cachedAnchorInfo == null) {
+                    finishPhotoCaptureSequence(shot, successful = false)
+                    return
+                }
+                PLog.i(
+                    TAG,
+                    "RAW ZSL capture: id=${shot.id} cached=${shot.cachedFrameCount} " +
+                        "fresh=${shot.freshFrameCount} anchor=${anchor.result.frameNumber}",
+                )
+                if (shot.freshFrameCount == 0) {
+                    finishPhotoCaptureSequence(shot, successful = true)
+                } else {
+                    lastCaptureResult = null
+                    burstGyroRecorder.start(cameraHandler)
+                    performCapture(device, reader, baseExposureResult = anchor.sourceResult)
+                }
+                return
             }
 
             val baseExposureResult = lastCaptureResult
             // 关键修复：每次拍照前重置拍摄结果
             lastCaptureResult = null
-
             PLog.i(
                 TAG,
                 "开始拍照 - 闪光模式: ${_state.value.flashMode}, ISO模式: ${if (_state.value.isIsoAuto) "自动" else "手动(${_state.value.iso})"}"
             )
-
-            if (!_state.value.useLivePhoto) {
-                // 播放快门音效
-                onPlayShutterSound?.invoke()
-            }
-
-            _state.value = _state.value.copy(isCapturing = true)
-
             // 只有在【自动曝光 + 单次闪光】时才使用预闪流程
             // 手动曝光模式下，AE_PRECAPTURE_TRIGGER 不生效（因为 AE_MODE=OFF），直接拍照
-            val currentState = _state.value
+            val currentState = if (isRawCaptureReader(reader)) shot.state else _state.value
             if (currentState.requiresMultiFrameCaptureSequence) {
                 burstGyroRecorder.start(cameraHandler)
             }
-            prepareCaptureLighting(device, reader, baseExposureResult)
+            prepareCaptureLighting(device, reader, baseExposureResult, currentState)
 
         } catch (e: Exception) {
             PLog.e(TAG, "Failed to capture", e)
@@ -7896,6 +9143,8 @@ class Camera2Controller(private val context: Context) {
             _state.value = _state.value.copy(isCapturing = false)
             burstGyroRecorder.stop()
             resetPreviewAfterCapture()
+        } finally {
+            cachedFrames.forEach(RawZslFrameCache.Frame::close)
         }
     }
 
@@ -7921,20 +9170,23 @@ class Camera2Controller(private val context: Context) {
         )
 
         try {
-            if (playShutterSound && !_state.value.useLivePhoto) {
+            if (playShutterSound && !_state.value.isLivePhotoEnabled) {
                 onPlayShutterSound?.invoke()
             }
+            val shot = activePhotoCapture ?: error("Missing HDR capture reservation")
+            val captureOptions = shot.photoCaptureOptions
             val manualBaseExposure = resolveHdrBracketManualBaseExposure(currentState, baseExposureResult)
             logHdrBracketBaseExposure(currentState, baseExposureResult, manualBaseExposure)
             val requests = evOffsets.mapIndexed { index, evOffset ->
-                device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                device.createCaptureRequest(captureOptions.template.camera2Value).apply {
                     setTag(index)
                     addTarget(reader.surface)
                     applyBaseCameraSettings(
                         builder = this,
                         isCapture = true,
                         isRawCapture = false,
-                        disableZslForHdrCapture = true
+                        disableZslForHdrCapture = true,
+                        currentState = currentState,
                     )
                     applyHdrBracketExposure(this, currentState, evOffset, manualBaseExposure)
                     setAePrecaptureTriggerIfSupported(
@@ -7953,11 +9205,11 @@ class Camera2Controller(private val context: Context) {
                         lockExposure = false,
                         isRawCapture = false,
                     )
+                    captureOptions.intent.camera2Value?.let { set(CaptureRequest.CONTROL_CAPTURE_INTENT, it) }
                     PLog.d(TAG, "HDR bracket request[$index]: ev=$evOffset, manual=${manualBaseExposure != null}")
                 }.build()
             }
 
-            val shot = activePhotoCapture ?: error("Missing HDR capture reservation")
             shot.state = shot.state.copy(hdrBracketCapturing = true, hdrBracketFrameCount = hdrFrameCount)
             submitPhotoCapture(shot, session, requests, baseExposureResult)
         } catch (e: Exception) {
@@ -7995,12 +9247,12 @@ class Camera2Controller(private val context: Context) {
         if (!isManualSensorSupported || !availableAeModes.contains(CaptureRequest.CONTROL_AE_MODE_OFF)) {
             return null
         }
-        val baseIso = if (state.isAutoExposure) {
+        val baseIso = if (usesCameraAutoExposure(state)) {
             baseExposureResult?.get(CaptureResult.SENSOR_SENSITIVITY)
         } else {
             state.iso
         } ?: return null
-        val baseShutter = if (state.isAutoExposure) {
+        val baseShutter = if (usesCameraAutoExposure(state)) {
             baseExposureResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
         } else {
             state.shutterSpeed
@@ -8128,6 +9380,7 @@ class Camera2Controller(private val context: Context) {
         baseResult: CaptureResult?,
         lockExposure: Boolean,
         isRawCapture: Boolean,
+        preferManualExposureLock: Boolean = false,
     ) {
         if (!state.requiresMultiFrameCaptureSequence) return
 
@@ -8138,7 +9391,15 @@ class Camera2Controller(private val context: Context) {
             }
             val requestUsesManualExposure =
                 builder.get(CaptureRequest.CONTROL_AE_MODE) == CaptureRequest.CONTROL_AE_MODE_OFF
-            if (isRawCapture && !requestUsesManualExposure && !useMultiFrameTorch) {
+            val aeLockAvailable = getActiveOpenCameraCharacteristics()
+                ?.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true
+            val shouldSwitchToManualExposure =
+                isRawCapture &&
+                !requestUsesManualExposure &&
+                !useMultiFrameTorch &&
+                !state.isLivePhotoEnabled &&
+                (preferManualExposureLock || !aeLockAvailable)
+            if (shouldSwitchToManualExposure) {
                 val lockedIso = baseResult?.get(CaptureResult.SENSOR_SENSITIVITY)
                 val lockedExposure = baseResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                 val canUseManualExposure = isManualSensorSupported &&
@@ -8149,12 +9410,11 @@ class Camera2Controller(private val context: Context) {
                     builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                     builder.set(CaptureRequest.SENSOR_SENSITIVITY, lockedIso)
                     builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, lockedExposure)
+                    applyPreservedPostRawBoostIfSupported(builder, baseResult)
                 }
             }
 
             if (builder.get(CaptureRequest.CONTROL_AE_MODE) != CaptureRequest.CONTROL_AE_MODE_OFF) {
-                val aeLockAvailable = getActiveOpenCameraCharacteristics()
-                    ?.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true
                 if (aeLockAvailable) {
                     builder.set(CaptureRequest.CONTROL_AE_LOCK, true)
                 }
@@ -8170,13 +9430,30 @@ class Camera2Controller(private val context: Context) {
         PLog.d(
             TAG,
             "Multi-frame capture locked exposure=$lockExposure " +
+                    "preferManual=$preferManualExposureLock " +
                     "ae=${builder.get(CaptureRequest.CONTROL_AE_MODE)} " +
+                    "aeLock=${builder.get(CaptureRequest.CONTROL_AE_LOCK)} " +
                     "flash=${builder.get(CaptureRequest.FLASH_MODE)} " +
                     "iso=${builder.get(CaptureRequest.SENSOR_SENSITIVITY)} " +
                     "shutter=${builder.get(CaptureRequest.SENSOR_EXPOSURE_TIME)} " +
+                    "boost=${builder.get(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST)} " +
                     "af=${builder.get(CaptureRequest.CONTROL_AF_MODE)} " +
                     "focus=${builder.get(CaptureRequest.LENS_FOCUS_DISTANCE)}"
         )
+    }
+
+    private fun applyPreservedPostRawBoostIfSupported(
+        builder: CaptureRequest.Builder,
+        baseResult: CaptureResult?,
+    ) {
+        if (!isCaptureRequestKeyAvailable(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST.name)) return
+        val boost = baseResult?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: return
+        val range = getActiveOpenCameraCharacteristics()
+            ?.readMetadataOrNull(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+        val clampedBoost = range?.clamp(boost) ?: boost
+        if (clampedBoost > 0) {
+            builder.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, clampedBoost)
+        }
     }
 
     private fun buildMultiFrameShortCaptureRequest(
@@ -8187,9 +9464,9 @@ class Camera2Controller(private val context: Context) {
         baseRequest: CaptureRequest,
         isRawCapture: Boolean,
     ): CaptureRequest {
-        return device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+        val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
             addTarget(reader.surface)
-            applyBaseCameraSettings(this, isCapture = true, isRawCapture = isRawCapture)
+            applyBaseCameraSettings(this, isCapture = true, isRawCapture = isRawCapture, currentState = state)
             setAePrecaptureTriggerIfSupported(
                 this,
                 CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE,
@@ -8202,6 +9479,7 @@ class Camera2Controller(private val context: Context) {
                 baseResult = baseResult,
                 lockExposure = true,
                 isRawCapture = isRawCapture,
+                preferManualExposureLock = true,
             )
             applyMultiFrameShortExposure(
                 builder = this,
@@ -8209,8 +9487,8 @@ class Camera2Controller(private val context: Context) {
                 baseResult = baseResult,
                 baseRequest = baseRequest,
             )
-            setTag(MultiFrameCaptureRole.SHORT)
-        }.build()
+        }
+        return buildRawMeteredRequest(builder, MultiFrameCaptureRole.SHORT, baseRequest.rawMeteringRequest)
     }
 
     private fun applyMultiFrameShortExposure(
@@ -8293,7 +9571,7 @@ class Camera2Controller(private val context: Context) {
     ): CaptureRequest? {
         val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
             addTarget(reader.surface)
-            applyBaseCameraSettings(this, isCapture = true, isRawCapture = isRawCapture)
+            applyBaseCameraSettings(this, isCapture = true, isRawCapture = isRawCapture, currentState = state)
             setAePrecaptureTriggerIfSupported(
                 this,
                 CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE,
@@ -8306,11 +9584,11 @@ class Camera2Controller(private val context: Context) {
                 baseResult = baseResult,
                 lockExposure = true,
                 isRawCapture = isRawCapture,
+                preferManualExposureLock = true,
             )
         }
         if (!applyMultiFrameLongExposure(builder, state, baseResult, baseRequest)) return null
-        builder.setTag(MultiFrameCaptureRole.LONG)
-        return builder.build()
+        return buildRawMeteredRequest(builder, MultiFrameCaptureRole.LONG, baseRequest.rawMeteringRequest)
     }
 
     private fun applyMultiFrameLongExposure(
@@ -8401,14 +9679,14 @@ class Camera2Controller(private val context: Context) {
     }
 
     private fun shouldUseJpgMaxHdrCapture(state: CameraState, isRawCapture: Boolean): Boolean {
-        return state.captureMode == CaptureMode.PHOTO &&
+        return state.captureMode.isPhoto &&
                 state.isJpgMaxHdrEnabled &&
                 !isMultiFrameTorchCaptureActive &&
                 !isRawCapture &&
                 !state.burstCapturing &&
                 !state.hdrBracketCapturing &&
                 !state.useMultipleExposure &&
-                !state.useLivePhoto
+                !state.isLivePhotoEnabled
     }
 
     private fun shouldUseMultiFrameTorch(state: CameraState): Boolean {
@@ -8438,7 +9716,13 @@ class Camera2Controller(private val context: Context) {
     ) {
         try {
             val isRawCapture = isRawCaptureReader(reader)
-            val currentState = stillFlashCaptureState ?: _state.value
+            val shot = activePhotoCapture ?: error("Missing photo capture reservation")
+            val isRawZslTopUp = shot.cachedFrameCount > 0
+            val currentState = if (isRawCapture) {
+                shot.state
+            } else {
+                stillFlashCaptureState ?: _state.value
+            }
             val useMultiFrameTorch = isMultiFrameTorchCaptureActive
             if (shouldUseJpgMaxHdrCapture(currentState, isRawCapture)) {
                 val session = captureSession ?: run {
@@ -8448,7 +9732,7 @@ class Camera2Controller(private val context: Context) {
                     resetPreviewAfterCapture()
                     return
                 }
-                PLog.d(TAG, "JPGmax YUV bracket capture")
+                PLog.d(TAG, "JPGmax YUV bracket capture: options=${shot.photoCaptureOptions}")
                 performHdrBracketCapture(
                     device = device,
                     reader = reader,
@@ -8461,9 +9745,17 @@ class Camera2Controller(private val context: Context) {
             }
             val session = captureSession
                 ?: throw IllegalStateException("Capture session unavailable")
+            refreshUnavailableEyeMetering()
 
-            val captureBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+            val useHdrPlusBracketExposurePlan =
+                currentState.isHdrPlusBracketExposureEnabled &&
+                    !useMultiFrameTorch &&
+                    !(currentState.isLivePhotoEnabled && usesCameraAutoExposure(currentState))
+            val captureOptions = shot.photoCaptureOptions
+            val captureBuilder = device.createCaptureRequest(captureOptions.template.camera2Value).apply {
                 addTarget(reader.surface)
+                // Xiaomi requires the YUV companion on stills. The binned RAW remains preview-only.
+                ultraHighResolutionCompanionReader?.surface?.let(::addTarget)
 
                 // Do not mirror still capture frames to the GL preview SurfaceTexture.
                 // Some camera HALs occasionally deliver a still-capture buffer that
@@ -8480,7 +9772,11 @@ class Camera2Controller(private val context: Context) {
                     isRawCapture = isRawCapture,
                     currentState = currentState,
                 )
-
+                captureOptions.intent.camera2Value?.let { set(CaptureRequest.CONTROL_CAPTURE_INTENT, it) }
+                shot.ultraHighResolutionAttempt?.let { attempt ->
+                    setZslDisabledIfSupported(this)
+                    attempt.profile.applyStillParameters(this, attempt.variant.sensorModeRow)
+                }
                 // A previous multi-frame/torch sequence may have used AE_LOCK. Standard
                 // single-frame flash capture must let the flash AE routine choose exposure.
                 if (!currentState.requiresMultiFrameCaptureSequence) {
@@ -8488,7 +9784,7 @@ class Camera2Controller(private val context: Context) {
                 }
 
                 if (useMultiFrameTorch) {
-                    if (currentState.isAutoExposure) {
+                    if (usesCameraAutoExposure(currentState)) {
                         set(
                             CaptureRequest.CONTROL_AE_MODE,
                             resolveSupportedAeMode(CaptureRequest.CONTROL_AE_MODE_ON)
@@ -8530,11 +9826,33 @@ class Camera2Controller(private val context: Context) {
                     baseResult = baseExposureResult,
                     lockExposure = true,
                     isRawCapture = isRawCapture,
+                    preferManualExposureLock = isRawCapture &&
+                        (useHdrPlusBracketExposurePlan || shot.ultraHighResolutionAttempt != null),
                 )
+                if (isRawZslTopUp) {
+                    val anchor = checkNotNull(baseExposureResult)
+                    setZslDisabledIfSupported(this)
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.CONTROL_AE_LOCK, false)
+                    set(CaptureRequest.SENSOR_SENSITIVITY, checkNotNull(anchor.get(CaptureResult.SENSOR_SENSITIVITY)))
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, checkNotNull(anchor.get(CaptureResult.SENSOR_EXPOSURE_TIME)))
+                    applyPreservedPostRawBoostIfSupported(this, anchor)
+                    val aperture = anchor.readPhysicalAperture(apertureCameraId)
+                    if (aperture != null && aperture in currentState.availableApertures) {
+                        applyPhysicalApertureSettings(this, currentState.copy(requestedPhysicalAperture = aperture))
+                    }
+                    val focus = resolveValidFocusDistance(anchor, currentState)
+                    if (focus != null && CaptureRequest.CONTROL_AF_MODE_OFF in availableAfModes) {
+                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                        set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
+                    }
+                }
 
                 PLog.d(
                     TAG,
                     "Capture request built and ready to send: " +
+                        "template=${captureOptions.template}, " +
+                        "intent=${get(CaptureRequest.CONTROL_CAPTURE_INTENT)}, " +
                         "aeMode=${get(CaptureRequest.CONTROL_AE_MODE)}, " +
                         "aeTrigger=${get(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER)}, " +
                         "aeLock=${get(CaptureRequest.CONTROL_AE_LOCK)}, " +
@@ -8547,12 +9865,12 @@ class Camera2Controller(private val context: Context) {
             if (currentState.requiresMultiFrameCaptureSequence) {
                 // Burst Mode
                 val frameCount = currentState.activeMultiFrameCount
-                captureBuilder.setTag(MultiFrameCaptureRole.BASE)
-                val baseRequest = captureBuilder.build()
-                val useHdrPlusBracketExposurePlan =
-                    currentState.isHdrPlusBracketExposureEnabled && !useMultiFrameTorch
+                val metering = if (isRawZslTopUp) baseExposureResult?.request?.rawMeteringRequest else null
+                val baseRequest = buildRawMeteredRequest(
+                    captureBuilder, MultiFrameCaptureRole.BASE, metering ?: currentRawMeteringRequest(),
+                )
                 val requests = if (!useHdrPlusBracketExposurePlan) {
-                    List(frameCount) { baseRequest }
+                    List(shot.freshFrameCount) { baseRequest }
                 } else {
                     val normalFrameCount = MultiFrameConfig.hdrPlusNormalFrameCount(frameCount)
                     val shortFrameCount = MultiFrameConfig.hdrPlusShortFrameCount(frameCount)
@@ -8581,22 +9899,30 @@ class Camera2Controller(private val context: Context) {
                     } else {
                         null
                     }
+                    val leadingNormalFrameCount = if (normalFrameCount >= 2) 1 else 0
+                    val trailingNormalFrameCount = (normalFrameCount - leadingNormalFrameCount).coerceAtLeast(0)
                     val radianceRequests = buildList(
                         MultiFrameConfig.hdrPlusCaptureFrameCount(frameCount)
                     ) {
-                        repeat(normalFrameCount) {
+                        // Place short/long bracket frames before trailing 0EV base frames so the
+                        // sensor exposure pipeline settles back to normal exposure before preview resumes.
+                        repeat(leadingNormalFrameCount) {
                             add(baseRequest)
                         }
                         shortRequest?.let(::add)
                         repeat(longFrameCount) {
                             add(longRequest ?: baseRequest)
                         }
+                        repeat(trailingNormalFrameCount) {
+                            add(baseRequest)
+                        }
                     }
                     val scheduledLongFrameCount = if (longRequest != null) longFrameCount else 0
                     PLog.i(
                         TAG,
-                        "HDR+ burst plan: normalFrames=$normalFrameCount shortFrames=" +
-                            "$shortFrameCount " +
+                        "HDR+ burst plan: normalFrames=$normalFrameCount " +
+                            "(leading=$leadingNormalFrameCount, trailing=$trailingNormalFrameCount) " +
+                            "shortFrames=$shortFrameCount " +
                             "longFrames=$scheduledLongFrameCount " +
                             "fallbackNormalFrames=${longFrameCount - scheduledLongFrameCount} " +
                             "shortTargetEv=${currentState.hdrPlusShortFrameExposureEv} " +
@@ -8628,21 +9954,24 @@ class Camera2Controller(private val context: Context) {
                     )
                 }
 
-                val shot = activePhotoCapture ?: error("Missing multi-frame capture reservation")
                 submitPhotoCapture(shot, session, requests, baseExposureResult)
             } else {
-                val shot = activePhotoCapture ?: error("Missing single capture reservation")
-                submitPhotoCapture(shot, session, listOf(captureBuilder.build()), baseExposureResult)
+                submitPhotoCapture(shot, session, listOf(buildRawMeteredRequest(captureBuilder)), baseExposureResult)
             }
         } catch (e: Exception) {
             PLog.e(TAG, "Failed to perform capture", e)
+            activePhotoCapture?.takeIf { it.ultraHighResolutionAttempt != null }?.let { shot ->
+                failPhotoCapture(shot, "Ultra HD capture request rejected", retryUltra = true)
+                finishPhotoCaptureSequence(shot, successful = false)
+                return
+            }
             _state.value = _state.value.copy(isCapturing = false)
             burstGyroRecorder.stop()
             resetPreviewAfterCapture()
         }
     }
 
-    private fun resetPreviewAfterCapture(keepLivePhotoCapture: Boolean = false) {
+    private fun resetPreviewAfterCapture() {
         pendingContinuousBurstCapture?.let {
             failPhotoCapture(it, "continuous burst preparation cancelled")
         }
@@ -8652,26 +9981,45 @@ class Camera2Controller(private val context: Context) {
             activePhotoCapture = null
             _state.update { it.copy(isCapturing = false, hdrBracketCapturing = false, hdrBracketFrameCount = 0) }
         }
-        if (!keepLivePhotoCapture) {
-            livePhotoVideoStartTimestampUs?.let(livePhotoRecorder::cancelCapture)
-            livePhotoVideoStartTimestampUs = null
+        val needsPreviewRestore =
+            previewModifiedForCapture ||
+            stillFlashPrecapture != null ||
+            stillFlashCaptureState != null ||
+            stillFlashAfMode != null ||
+            isCaptureFocusFrozen ||
+            isMultiFrameTorchCaptureActive ||
+            isContinuousBurstTorchActive ||
+            activeMultiFrameTorchWarmupGeneration != 0L
+        val afTriggerModeToCancel = stillFlashAfMode?.takeIf {
+            supportsAfTrigger(it) && isCaptureRequestKeyAvailable(CaptureRequest.CONTROL_AF_TRIGGER.name)
         }
+        val shouldCancelAePrecapture =
+            previewModifiedForCapture ||
+            stillFlashPrecapture != null ||
+            stillFlashCaptureState != null ||
+            isMultiFrameTorchCaptureActive ||
+            isContinuousBurstTorchActive ||
+            activeMultiFrameTorchWarmupGeneration != 0L
+
         // 重置拍照状态机
         clearPrecaptureTracking()
         clearMultiFrameTorchWarmupTracking()
         isMultiFrameTorchCaptureActive = false
         isContinuousBurstTorchActive = false
+        previewModifiedForCapture = false
         pendingCaptureDevice = null
         pendingCaptureReader = null
         pendingCaptureBaseExposureResult = null
+
+        if (!needsPreviewRestore) {
+            clearCaptureFocusState("capture sequence finished without preview override")
+            return
+        }
 
         // 关键修复：检查相机和会话是否仍然有效
         val device = cameraDevice
         val session = captureSession
         val builder = previewRequestBuilder
-        val afTriggerModeToCancel = stillFlashAfMode?.takeIf {
-            supportsAfTrigger(it) && isCaptureRequestKeyAvailable(CaptureRequest.CONTROL_AF_TRIGGER.name)
-        }
 
         if (device == null || session == null || builder == null) {
             PLog.v(TAG, "resetPreviewAfterCapture: camera not ready, skipping")
@@ -8680,20 +10028,29 @@ class Camera2Controller(private val context: Context) {
         }
 
         try {
-            if (afTriggerModeToCancel != null) {
-                builder.set(CaptureRequest.CONTROL_AF_MODE, afTriggerModeToCancel)
-                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
-            } else {
-                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+            if (afTriggerModeToCancel != null || shouldCancelAePrecapture) {
+                if (afTriggerModeToCancel != null) {
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, afTriggerModeToCancel)
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                } else {
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                }
+                if (shouldCancelAePrecapture) {
+                    setAePrecaptureTriggerIfSupported(
+                        builder,
+                        CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL,
+                    )
+                } else {
+                    setAePrecaptureTriggerIfSupported(
+                        builder,
+                        CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE,
+                    )
+                }
+                // The preview builder also targets the stabilization ImageReader. Keep this one-shot
+                // AF/AE reset request on the normal preview callback so its YUV image has matching
+                // CaptureResult metadata; otherwise the stabilizer must emit an identity-pose frame.
+                session.capture(buildRawMeteredRequest(builder), previewCallback, cameraHandler)
             }
-            setAePrecaptureTriggerIfSupported(
-                builder,
-                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL,
-            )
-            // The preview builder also targets the stabilization ImageReader. Keep this one-shot
-            // AF/AE reset request on the normal preview callback so its YUV image has matching
-            // CaptureResult metadata; otherwise the stabilizer must emit an identity-pose frame.
-            session.capture(builder.build(), previewCallback, cameraHandler)
 
             clearCaptureFocusState("capture sequence finished")
             applyBaseCameraSettings(builder, isCapture = false)
@@ -8703,8 +10060,9 @@ class Camera2Controller(private val context: Context) {
                 builder,
                 CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE,
             )
-            session.setRepeatingRequest(builder.build(), previewCallback, cameraHandler)
+            submitRegularPreviewRequest(session, builder)
             PLog.i(TAG, "Capture preview restored: cancelledAfMode=$afTriggerModeToCancel " +
+                "cancelledAePrecapture=$shouldCancelAePrecapture " +
                 "previewAfMode=${builder.get(CaptureRequest.CONTROL_AF_MODE)}")
         } catch (e: Exception) {
             PLog.e(TAG, "Failed to reset preview", e)
@@ -8743,17 +10101,17 @@ class Camera2Controller(private val context: Context) {
         val openCameraId = getCurrentOpenCameraId()
         val zoomRatio = captureState.zoomRatio
 
-        // 从 CameraCharacteristics 获取镜头固定信息
-        var aperture: Float? = null
+        var fixedAperture: Float? = null
         var characteristicsForMetadata: CameraCharacteristics? = null
 
         try {
             val characteristics = effectiveCharacteristics ?: getCameraCharacteristicsCached(openCameraId)
             characteristicsForMetadata = characteristics
 
-            // 光圈值（取第一个可用光圈）
-            val apertures = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
-            aperture = apertures?.firstOrNull()
+            fixedAperture = characteristics
+                .readMetadataOrNull(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
+                ?.singleOrNull()
+                ?.takeIf { it.isFinite() && it > 0f }
 
         } catch (e: Exception) {
             PLog.e(TAG, "Failed to get camera characteristics for EXIF", e)
@@ -8766,11 +10124,14 @@ class Camera2Controller(private val context: Context) {
         val whiteBalance = if (awbModeForExif == CameraMetadata.CONTROL_AWB_MODE_AUTO) 0 else 1
         val flashState = result?.get(CaptureResult.FLASH_STATE) ?: captureState.flashMode
 
-        // 如果有实时的光圈/焦距，使用实时值
-        result?.get(CaptureResult.LENS_APERTURE)?.let { aperture = it }
+        val aperture = result?.readPhysicalAperture() ?: when {
+            effectiveCharacteristics == null -> captureState.physicalAperture ?: fixedAperture
+            captureState.isApertureAdjustable -> null
+            else -> fixedAperture
+        }
         val resolvedFocalLength = resolveCaptureFocalLength(
             characteristics = characteristicsForMetadata,
-            captureResultFocalLength = result?.get(CaptureResult.LENS_FOCAL_LENGTH),
+            result = result,
             zoomRatio = zoomRatio,
             captureState = captureState,
         )
@@ -8808,17 +10169,43 @@ class Camera2Controller(private val context: Context) {
 
     private fun resolveCaptureFocalLength(
         characteristics: CameraCharacteristics?,
-        captureResultFocalLength: Float?,
+        result: CaptureResult?,
         zoomRatio: Float,
         captureState: CameraState = _state.value,
     ): ResolvedCaptureFocalLength {
         val selectedCamera = captureState.getCurrentCameraInfo()
+        val captureResultFocalLength = result?.get(CaptureResult.LENS_FOCAL_LENGTH)
         val selectedCameraFocalLength = selectedCamera?.focalLength?.takeIf { it > 0f }
         val selectedCameraFocalLength35mm = selectedCamera?.focalLength35mmEquivalent?.takeIf { it > 0f }
         val characteristicsFocalLength = characteristics
             ?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
             ?.firstOrNull()
             ?.takeIf { it > 0f }
+
+        val requestedOpticalFocalLength = if (result == null) {
+            Xiaomi17UltraOpticalZoom.requestedFocalLengthMm(selectedCamera, zoomRatio)?.toFloat()
+        } else if (Xiaomi17UltraOpticalZoom.supports(selectedCamera)) {
+            Xiaomi17UltraOpticalZoom.requestFocalLengthMm(result.request)
+        } else null
+        if (requestedOpticalFocalLength != null) {
+            val shortEndEquivalent = Xiaomi17UltraOpticalZoom.MIN_FOCAL_LENGTH_MM.toFloat()
+            val shortEndFocalLength = selectedCameraFocalLength ?: characteristicsFocalLength
+            val reportedFocalLength = captureResultFocalLength?.takeIf { it.isFinite() && it > 0f }
+            // The HAL can report the short-end focal length for every position of the optics.
+            val movedFocalLength = reportedFocalLength?.takeIf { focalLength ->
+                shortEndFocalLength?.let { abs(focalLength - it) > 0.01f } ?: (focalLength >= 21f)
+            }
+            val opticalFocalLength = Xiaomi17UltraOpticalZoom.resultFocalLengthMm(result)
+                ?: movedFocalLength?.let { focalLength ->
+                    shortEndFocalLength?.let { focalLength / it * shortEndEquivalent }
+                }
+                ?: requestedOpticalFocalLength
+            return ResolvedCaptureFocalLength(
+                focalLength = movedFocalLength
+                    ?: (reportedFocalLength ?: shortEndFocalLength)?.times(opticalFocalLength / shortEndEquivalent),
+                focalLength35mm = opticalFocalLength.roundToInt(),
+            )
+        }
 
         val baseFocalLength = selectedCameraFocalLength
             ?: captureResultFocalLength?.takeIf { it > 0f }
@@ -8980,15 +10367,19 @@ class Camera2Controller(private val context: Context) {
         // A delayed close callback from the old session must not clear its replacement.
         if (session == null || captureSession !== session) return
         clearStabilizationInput()
+        clearRawPreview()
         captureSession = null
-        _enginePreviewSource.value = null
+        clearEnginePreviewSession()
         previewRequestBuilder = null
+        previewRawMeteringRequest = null
+        previewEyeMeteringRequest = null
         val wasBurstCapturing = _state.value.burstCapturing
         burstCapturing = false
         _state.update {
             it.copy(
                 isPreviewActive = false,
                 previewFirstFrameTimestampNs = null,
+                eyeMeteringPoint = null,
                 burstCapturing = false,
                 isCapturing = if (wasBurstCapturing) false else it.isCapturing,
             )
@@ -9045,16 +10436,32 @@ class Camera2Controller(private val context: Context) {
         image: SafeImage,
         result: TotalCaptureResult?,
         shot: PhotoCaptureContext,
+        fromRawZsl: Boolean = false,
     ) {
         try {
             // Reject malformed HAL buffers while this capture still owns its failure/cleanup path.
             image.validateBufferLayout()
             val width = image.width
             val height = image.height
+            val ultraAttempt = shot.ultraHighResolutionAttempt
+            if (ultraAttempt != null) {
+                require(width == ultraAttempt.profile.captureSize.width && height == ultraAttempt.profile.captureSize.height &&
+                    image.sourceFormat == ultraAttempt.profile.rawFormat
+                ) { "Unexpected Ultra HD RAW: ${width}x$height, format=${image.sourceFormat}" }
+                if (image.sourceFormat == ImageFormat.RAW10) {
+                    val blackLevel = result?.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
+                        ?.maxOrNull()?.takeIf { it.isFinite() && it in 0f..1023f }?.roundToInt()
+                        ?: shot.characteristics?.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+                            ?.getOffsetForIndex(0, 0)?.takeIf { it in 0..1023 } ?: 0
+                    image.requireUltraHighResolutionRawReadout(blackLevel)
+                }
+                PLog.i(TAG, "Ultra HD RAW accepted: camera=${ultraAttempt.cameraId}, ${width}x$height, ${ultraAttempt.variant}")
+            }
             val reportedPhysicalCameraId = result
                 ?.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
-            val effectivePhysicalCameraId = shot.physicalCameraId
-                ?: reportedPhysicalCameraId
+            var effectivePhysicalCameraId = if (ultraAttempt == null) {
+                shot.physicalCameraId ?: reportedPhysicalCameraId
+            } else null
             var effectiveCharacteristics = effectivePhysicalCameraId
                 ?.let { cameraId ->
                     getCameraCharacteristicsOrNull(cameraId, "captured RAW physical camera")
@@ -9066,7 +10473,7 @@ class Camera2Controller(private val context: Context) {
 
             // For RAW images, ensure characteristics match image dimensions to avoid DngCreator crash.
             // This is especially important for logical multi-camera devices where the RAW might come from a physical sub-camera.
-            if (image.format == ImageFormat.RAW_SENSOR && result != null) {
+            if (ultraAttempt == null && image.format == ImageFormat.RAW_SENSOR && result != null) {
                 val checkMatch = { chars: CameraCharacteristics? ->
                     val pixelArray = chars?.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
                     val preCorrectionArray = chars?.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
@@ -9088,6 +10495,7 @@ class Camera2Controller(private val context: Context) {
                                 PLog.i(TAG, "Found matching physical camera $physicalId for RAW image")
                                 effectiveCharacteristics = physicalChars
                                 effectiveResult = physicalResult
+                                effectivePhysicalCameraId = physicalId
                                 break
                             }
                         } catch (e: Exception) {
@@ -9096,14 +10504,6 @@ class Camera2Controller(private val context: Context) {
                     }
                 }
             }
-
-//            if (
-//                image.format == ImageFormat.RAW_SENSOR &&
-//                effectiveCharacteristics != null &&
-//                effectiveResult != null
-//            ) {
-//                logRawColorMatrices(effectiveCharacteristics, effectiveResult)
-//            }
 
             // 构建 CaptureInfo
             val captureInfo = rebuildCaptureInfo(
@@ -9116,7 +10516,12 @@ class Camera2Controller(private val context: Context) {
                 captureState = shot.state,
                 captureTime = shot.captureTime,
                 exposureCompensationStep = shot.exposureCompensationStep,
-            ).copy(livePhotoVideoStartTimestampUs = shot.livePhotoStartTimestampUs)
+            ).copy(
+                opticalCameraId = effectivePhysicalCameraId ?: shot.opticalCameraId,
+                isUltraHighResolutionRaw = ultraAttempt != null,
+                ultraHighResolutionCfaMode = ultraAttempt?.profile?.cfaMode,
+                useDynamicRawWhiteLevel = ultraAttempt?.profile?.useDynamicRawWhiteLevel == true,
+            )
             val frameResult = effectiveResult ?: result
             val sensorTimestampNs = frameResult?.get(CaptureResult.SENSOR_TIMESTAMP) ?: image.timestamp
             val exposureTimeNs = frameResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
@@ -9141,32 +10546,45 @@ class Camera2Controller(private val context: Context) {
                         exposureTimeNs,
                         sensitivityIso,
                     ) ?: frozenMetadata?.exposureProduct ?: 0.0,
-                    desiredExposureProduct = RawExposureMath.productOrNull(
-                        frameResult.request.get(CaptureRequest.SENSOR_EXPOSURE_TIME),
-                        frameResult.request.get(CaptureRequest.SENSOR_SENSITIVITY),
-                    ) ?: frozenMetadata?.desiredExposureProduct,
+                    desiredExposureProduct = RawExposureMath.requestedProductOrNull(
+                        request = frameResult.request,
+                        fallback = frozenMetadata?.desiredExposureProduct,
+                    ),
                     focusDistanceDiopters = frameResult
                         .get(CaptureResult.LENS_FOCUS_DISTANCE)
                         ?: Float.NaN,
                     lensState = frameResult.get(CaptureResult.LENS_STATE),
                     rollingShutterSkewNs = frameResult.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW),
-                    gyroWindow = frozenMetadata?.gyroWindow
+                    gyroWindow = if (fromRawZsl) null else frozenMetadata?.gyroWindow
                         ?: burstGyroRecorder.exposureWindow(sensorTimestampNs, exposureTimeNs),
                     // Resolve noise from the same result as this RAW's ISO/CFA. The early
                     // snapshot belongs to the logical result, while dimension matching above
                     // may select a different physical sensor. If its profile is absent, let
                     // the noise resolver use its declared fallback, not another sensor's model.
                     channelNoiseProfile = captureChannelNoiseProfile(frameResult),
-                    multiFrameCaptureRole = frozenMetadata?.multiFrameCaptureRole
-                        ?: (frameResult.request.tag as? MultiFrameCaptureRole),
+                    multiFrameCaptureRole = if (fromRawZsl && shot.expectedFrames > 1) MultiFrameCaptureRole.BASE
+                        else frozenMetadata?.multiFrameCaptureRole ?: (frameResult.request.operationTag as? MultiFrameCaptureRole),
                     dynamicBlackLevelByCfaPosition = frameResult
                         .get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
                         ?.takeIf { it.size >= 4 }
                         ?.copyOf(4)
                         ?: frozenMetadata?.dynamicBlackLevelByCfaPosition?.copyOf(),
+                    fromRawZsl = fromRawZsl,
                 )
             } else {
                 null
+            }
+            if (shot.inspectRawIspCcm && frameResult != null) {
+                val role = frameMetadata?.multiFrameCaptureRole ?: (frameResult.request.operationTag as? MultiFrameCaptureRole)
+                if (role == null || role == MultiFrameCaptureRole.BASE) {
+                    try {
+                        logRawIspCcmComparison(
+                            shot, frameResult, effectiveCharacteristics?.associatedMetadataCameraId(), reportedPhysicalCameraId,
+                        )
+                    } catch (error: RuntimeException) {
+                        PLog.w(TAG, "Unable to compare RAW and preview CCM for capture ${shot.id}", error)
+                    }
+                }
             }
 
             if (shot.continuousBurst) {
@@ -9186,7 +10604,7 @@ class Camera2Controller(private val context: Context) {
         } catch (e: Exception) {
             PLog.e(TAG, "Error processing joined capture data", e)
             image.close()
-            failPhotoCapture(shot, "failed to construct captured frame")
+            failPhotoCapture(shot, "failed to construct captured frame: ${e.message}", retryUltra = true)
         }
     }
 
@@ -9225,7 +10643,7 @@ class Camera2Controller(private val context: Context) {
      */
     fun setUseLivePhoto(enabled: Boolean) {
         _state.value = _state.value.copy(useLivePhoto = enabled)
-        if (enabled && _state.value.captureMode == CaptureMode.PHOTO) {
+        if (_state.value.isLivePhotoEnabled) {
             livePhotoRecorder.startRecording()
         } else {
             livePhotoRecorder.stopRecording()
@@ -9246,46 +10664,27 @@ class Camera2Controller(private val context: Context) {
     }
 
     /**
-     * 执行 Live Photo 快照（在按下快门时尽早调用，以确定“之前”的时间范围）
-     */
-    fun snapshotLivePhoto() {
-        livePhotoVideoStartTimestampUs = livePhotoRecorder.snapshot()
-    }
-
-    /**
-     * 开始后台录制导出视频（在获得照片精确时间戳后调用）
-     * @param timestampUs 精确的拍照瞬间时间戳（纳秒/1000）
-     */
-    fun recordLivePhotoVideo(
-        timestampUs: Long? = null,
-        captureStartTimestampUs: Long? = null,
-        onCaptured: ((java.io.File, Long) -> Unit)? = null,
-    ) {
-        livePhotoRecorder.recordVideo(timestampUs, captureStartTimestampUs) { file, timestamp ->
-            onCaptured?.invoke(file, timestamp)
-            onLivePhotoVideoCaptured?.invoke(file, timestamp)
-        }
-    }
-
-    /**
      * 启动连拍
      */
-    fun startBurstCapture(onAccepted: (() -> Unit)? = null) {
+    fun startBurstCapture(photoCaptureOptions: PhotoCaptureOptions, onAccepted: (() -> Unit)? = null) {
         val handler = cameraHandler
         if (handler != null && Looper.myLooper() != handler.looper) {
-            handler.post { startBurstCapture(onAccepted) }
+            handler.post { startBurstCapture(photoCaptureOptions, onAccepted) }
             return
         }
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         val builder = previewRequestBuilder ?: return
         val reader = imageReader ?: return
+        if (_state.value.ultraHighResolutionEnabled || ultraHighResolutionAttempt != null) return
         val isStartingNewBurst = !_state.value.burstCapturing
         if (isStartingNewBurst && (_state.value.isCapturing || photoCaptures.values.any { it.continuousBurst })) return
         if (!isStartingNewBurst && onAccepted != null) return
+        if (isStartingNewBurst) clearRawZslFrames()
         val shot = pendingContinuousBurstCapture ?: reservePhotoCapture(
             _state.value.copy(burstCapturing = true, isCapturing = true),
             reader,
+            photoCaptureOptions,
             continuousBurst = true,
         )
         pendingContinuousBurstCapture = null
@@ -9298,8 +10697,7 @@ class Camera2Controller(private val context: Context) {
             return
         }
         if (isStartingNewBurst) {
-            livePhotoVideoStartTimestampUs = null
-            PLog.d(TAG, "Start Burst Capture")
+            PLog.d(TAG, "Start Burst Capture: options=${shot.photoCaptureOptions}")
             _state.update { it.copy(burstCapturing = true, isCapturing = true) }
             burstCapturing = true
             try {
@@ -9319,15 +10717,15 @@ class Camera2Controller(private val context: Context) {
             runMultiFrameTorchWarmupSequence {
                 if (!_state.value.burstCapturing) return@runMultiFrameTorchWarmupSequence
                 isContinuousBurstTorchActive = true
-                startBurstCapture()
+                startBurstCapture(shot.photoCaptureOptions)
             }
             return
         }
 
         try {
-            // Apply capture intent
             val isRawCapture = isRawCaptureReader(imageReader)
-            val captureBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+            val captureOptions = shot.photoCaptureOptions
+            val captureBuilder = device.createCaptureRequest(captureOptions.template.camera2Value).apply {
                 imageReader?.surface?.let { addTarget(it) }
                 if (!isRawCapture && shouldMirrorStillCaptureToPreview()) {
                     previewSurface?.let { addTarget(it) }
@@ -9336,9 +10734,10 @@ class Camera2Controller(private val context: Context) {
                 }
 
                 applyBaseCameraSettings(this, isCapture = true, isRawCapture = isRawCapture)
+                captureOptions.intent.camera2Value?.let { set(CaptureRequest.CONTROL_CAPTURE_INTENT, it) }
 
                 if (isContinuousBurstTorchActive) {
-                    if (_state.value.isAutoExposure) {
+                    if (usesCameraAutoExposure(_state.value)) {
                         set(
                             CaptureRequest.CONTROL_AE_MODE,
                             resolveSupportedAeMode(CaptureRequest.CONTROL_AE_MODE_ON)
@@ -9363,7 +10762,7 @@ class Camera2Controller(private val context: Context) {
                 builder.get(CaptureRequest.CONTROL_AE_REGIONS)?.let { set(CaptureRequest.CONTROL_AE_REGIONS, it) }
             }
 
-            val request = captureBuilder.build()
+            val request = buildRawMeteredRequest(captureBuilder)
             val requests = mutableListOf<CaptureRequest>()
             for (i in 0 until BURST_CAPTURE_BATCH_SIZE) {
                 requests.add(request)
@@ -9379,7 +10778,7 @@ class Camera2Controller(private val context: Context) {
     }
 
     private fun shouldMirrorStillCaptureToPreview(): Boolean {
-        val isLivePhotoCapture = _state.value.useLivePhoto || _state.value.isCapturingLivePhoto
+        val isLivePhotoCapture = _state.value.isLivePhotoEnabled || _state.value.isCapturingLivePhoto
         if (isLivePhotoCapture) {
             PLog.i(
                 TAG,
@@ -9390,7 +10789,7 @@ class Camera2Controller(private val context: Context) {
         return true
     }
 
-    private fun checkBurstCaptureContinue() {
+    private fun checkBurstCaptureContinue(photoCaptureOptions: PhotoCaptureOptions) {
         if (!state.value.burstCapturing) return
         if (CAPTURE_READER_MAX_IMAGES - openImagesCount.get() - reservedImageCount() < BURST_CAPTURE_BATCH_SIZE) {
             burstCapturing = false
@@ -9398,7 +10797,7 @@ class Camera2Controller(private val context: Context) {
             resetPreviewAfterCapture()
             return
         }
-        startBurstCapture()
+        startBurstCapture(photoCaptureOptions)
     }
 
     /**
