@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -142,10 +143,10 @@ enum class ActivePanel {
 
 private enum class CameraShootingMode {
     PROFESSIONAL,
+    VIDEO,
     PHOTO,
     PORTRAIT,
-    ULTRA_HIGH_RESOLUTION,
-    VIDEO
+    ULTRA_HIGH_RESOLUTION
 }
 
 private val CameraState.canChangeUltraHighResolutionMode: Boolean
@@ -164,11 +165,6 @@ private val VideoTopBarBaseHeight = 80.dp
 private val VideoTopBarLoweredOffset = 36.dp
 private val XpanViewfinderInnerBorder = 4.dp
 private val XpanSideControlReservedWidth = 56.dp
-
-private fun formatVirtualApertureFStop(aperture: Float): String {
-    val rounded = aperture.roundToInt()
-    return if (aperture == rounded.toFloat()) rounded.toString() else aperture.toString()
-}
 
 @Composable
 private fun cameraTopSafePadding(): Dp {
@@ -322,6 +318,8 @@ fun CameraScreen(
     var viewfinderAreaBounds by remember { mutableStateOf<Rect?>(null) }
     var zoomBarBounds by remember { mutableStateOf<Rect?>(null) }
     var parameterRulerBounds by remember { mutableStateOf<Rect?>(null) }
+    var virtualApertureBadgeBounds by remember { mutableStateOf<Rect?>(null) }
+    var virtualAperturePanelBounds by remember { mutableStateOf<Rect?>(null) }
     var galleryThumbnailBounds by remember { mutableStateOf<Rect?>(null) }
     var captureAnimationSnapshot by remember { mutableStateOf<CaptureAnimationSnapshot?>(null) }
     var previewTransitionActive by remember { mutableStateOf(true) }
@@ -419,12 +417,39 @@ fun CameraScreen(
         viewModel.setMeteringMode(mode)
         meteringModeFeedback.show(mode)
     }
-    BackHandler(enabled = activePanel == ActivePanel.FILTERS || activePanel == ActivePanel.SETTINGS) {
-        activePanel = ActivePanel.NONE
-    }
     var selectedParameter by remember { mutableStateOf(CameraParameter.EXPOSURE_COMPENSATION) }
     var showParameterRuler by remember(state.captureMode, state.useRaw, state.ultraHighResolutionEnabled) {
         mutableStateOf(false)
+    }
+    var isVirtualApertureExpanded by remember(state.captureMode) { mutableStateOf(false) }
+    val showVirtualApertureIndicator =
+        state.captureMode != CaptureMode.VIDEO &&
+            state.isVirtualApertureEnabled
+    LaunchedEffect(
+        showVirtualApertureIndicator,
+        activePanel,
+        showParameterRuler,
+        state.countdownValue
+    ) {
+        if (
+            !showVirtualApertureIndicator ||
+            activePanel != ActivePanel.NONE ||
+            showParameterRuler ||
+            state.countdownValue > 0
+        ) {
+            isVirtualApertureExpanded = false
+        }
+    }
+    BackHandler(
+        enabled = activePanel == ActivePanel.FILTERS ||
+            activePanel == ActivePanel.SETTINGS ||
+            isVirtualApertureExpanded
+    ) {
+        if (activePanel != ActivePanel.NONE) {
+            activePanel = ActivePanel.NONE
+        } else {
+            isVirtualApertureExpanded = false
+        }
     }
     val isXpan = state.aspectRatio == AspectRatio.XPAN
     val burstCapturingCount = viewModel.burstImageCount
@@ -1285,7 +1310,9 @@ fun CameraScreen(
                                                 val positionInRoot =
                                                     currentPreviewBounds.topLeft + firstPressedChange.position
                                                 zoomBarBounds?.contains(positionInRoot) == true ||
-                                                    parameterRulerBounds?.contains(positionInRoot) == true
+                                                    parameterRulerBounds?.contains(positionInRoot) == true ||
+                                                    virtualApertureBadgeBounds?.contains(positionInRoot) == true ||
+                                                    virtualAperturePanelBounds?.contains(positionInRoot) == true
                                             } else {
                                                 false
                                             }
@@ -1423,7 +1450,9 @@ fun CameraScreen(
                             focusPoint = state.focusPoint,
                             meteringPoint = state.meteringPoint,
                             canMoveMeteringPoint = state.canSetMeteringPoint &&
-                                !state.isCapturing && activePanel == ActivePanel.NONE,
+                                !state.isCapturing &&
+                                activePanel == ActivePanel.NONE &&
+                                !isVirtualApertureExpanded,
                             onMeteringPointMove = viewModel::moveMeteringPoint,
                             onFocusPointMove = viewModel::moveFocusPoint,
                             onMeteringPointMerge = viewModel::mergeMeteringPoint,
@@ -1448,6 +1477,8 @@ fun CameraScreen(
                                     viewModel.unlockFocus()
                                 } else if (activePanel != ActivePanel.NONE) {
                                     activePanel = ActivePanel.NONE
+                                } else if (isVirtualApertureExpanded) {
+                                    isVirtualApertureExpanded = false
                                 } else {
                                     viewModel.focusOnPoint(x, y, w, h)
                                 }
@@ -1455,6 +1486,8 @@ fun CameraScreen(
                             onLongPress = { x, y, w, h ->
                                 if (activePanel != ActivePanel.NONE) {
                                     activePanel = ActivePanel.NONE
+                                } else if (isVirtualApertureExpanded) {
+                                    isVirtualApertureExpanded = false
                                 } else {
                                     viewModel.lockFocusOnPoint(x, y, w, h)
                                 }
@@ -1543,58 +1576,6 @@ fun CameraScreen(
                     LensSwitchTransitionOverlay(lensSwitchTransition, Modifier.fillMaxSize())
 
                     val showLivePhotoIndicator = state.isLivePhotoEnabled
-                    val showVirtualApertureIndicator =
-                        state.captureMode != CaptureMode.VIDEO &&
-                            state.isVirtualApertureEnabled
-                    if (showLivePhotoIndicator || showVirtualApertureIndicator) {
-                        Column(
-                            modifier = Modifier
-                                .padding(
-                                    top = viewfinderTopOverlayPadding + 8.dp,
-                                    end = 12.dp
-                                )
-                                .align(Alignment.TopEnd),
-                            horizontalAlignment = Alignment.End,
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            if (showLivePhotoIndicator) {
-                                Surface(
-                                    color = Color.Black.copy(alpha = 0.8f),
-                                    shape = CircleShape
-                                ) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_live_photo),
-                                        contentDescription = null,
-                                        tint = Color.White,
-                                        modifier = Modifier
-                                            .padding(4.dp)
-                                            .size(18.dp)
-                                    )
-                                }
-                            }
-                            if (showVirtualApertureIndicator) {
-                                Surface(
-                                    color = Color.Black.copy(alpha = 0.2f),
-                                    shape = RoundedCornerShape(8.dp)
-                                ) {
-                                    Text(
-                                        text = stringResource(
-                                            R.string.virtual_aperture_viewfinder_hint,
-                                            formatVirtualApertureFStop(state.virtualAperture)
-                                        ),
-                                        color = Color.White,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        style = TextStyle(shadow = ViewfinderTextShadow),
-                                        modifier = Modifier.padding(
-                                            horizontal = 6.dp,
-                                            vertical = 3.dp
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    }
 
                     Box(
                         modifier = Modifier.fillMaxSize()
@@ -1641,6 +1622,54 @@ fun CameraScreen(
                                 aspectRatio = previewAspectRatio,
                                 modifier = Modifier.fillMaxSize()
                             )
+                        }
+
+                        if (showLivePhotoIndicator || showVirtualApertureIndicator) {
+                            Column(
+                                modifier = Modifier
+                                    .padding(
+                                        top = viewfinderTopOverlayPadding + 8.dp,
+                                        start = 12.dp,
+                                        end = 12.dp
+                                    )
+                                    .align(Alignment.TopEnd),
+                                horizontalAlignment = Alignment.End,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (showLivePhotoIndicator) {
+                                    Surface(
+                                        color = Color.Black.copy(alpha = 0.8f),
+                                        shape = CircleShape
+                                    ) {
+                                        Icon(
+                                            painterResource(R.drawable.ic_live_photo),
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier
+                                                .padding(4.dp)
+                                                .size(18.dp)
+                                        )
+                                    }
+                                }
+                                if (showVirtualApertureIndicator) {
+                                    VirtualApertureControl(
+                                        aperture = state.virtualAperture,
+                                        expanded = isVirtualApertureExpanded,
+                                        onToggleExpanded = {
+                                            if (isVirtualApertureExpanded) {
+                                                isVirtualApertureExpanded = false
+                                            } else {
+                                                showParameterRuler = false
+                                                activePanel = ActivePanel.NONE
+                                                isVirtualApertureExpanded = true
+                                            }
+                                        },
+                                        onApertureChange = viewModel::setAperture,
+                                        onBadgeBoundsChanged = { virtualApertureBadgeBounds = it },
+                                        onPanelBoundsChanged = { virtualAperturePanelBounds = it }
+                                    )
+                                }
+                            }
                         }
 
                         // 倒计时覆盖
@@ -2426,7 +2455,8 @@ private fun Controls(
                     CaptureModeSwitcher(
                         shootingMode = when {
                             state.captureMode == CaptureMode.VIDEO -> CameraShootingMode.VIDEO
-                            state.captureMode == CaptureMode.PORTRAIT -> CameraShootingMode.PORTRAIT
+                            state.captureMode == CaptureMode.PORTRAIT && CaptureMode.PORTRAIT.isAvailable ->
+                                CameraShootingMode.PORTRAIT
                             state.ultraHighResolutionEnabled -> CameraShootingMode.ULTRA_HIGH_RESOLUTION
                             state.isProfessionalMode -> CameraShootingMode.PROFESSIONAL
                             else -> CameraShootingMode.PHOTO
@@ -2778,7 +2808,7 @@ private fun rememberPhotoCaptureProgress(progress: PhotoCaptureProgress?): State
 }
 
 /**
- * Full-width scrolling mode switcher: every mode is shown, and the selected one, drawn as a pill
+ * Full-width scrolling mode switcher: the selected mode, drawn as a pill
  * in the accent color, is always scrolled to the horizontal centre. Tap a mode or drag the row;
  * a drag settles on the nearest selectable mode.
  */
@@ -2792,7 +2822,13 @@ private fun CaptureModeSwitcher(
     onModeSelected: (CameraShootingMode) -> Unit
 ) {
     val modes = remember(showUltraHighResolution) {
-        CameraShootingMode.entries.filter { showUltraHighResolution || it != CameraShootingMode.ULTRA_HIGH_RESOLUTION }
+        CameraShootingMode.entries.filter { mode ->
+            when (mode) {
+                CameraShootingMode.PORTRAIT -> CaptureMode.PORTRAIT.isAvailable
+                CameraShootingMode.ULTRA_HIGH_RESOLUTION -> showUltraHighResolution
+                else -> true
+            }
+        }
     }
     val selectedIndex = modes.indexOf(shootingMode)
     val currentSelectedIndex by rememberUpdatedState(selectedIndex)
@@ -2816,17 +2852,17 @@ private fun CaptureModeSwitcher(
             .height(CameraControlsLayoutDefaults.ModeSwitcherHeight),
         contentAlignment = Alignment.CenterStart
     ) {
-        val centerPx = constraints.maxWidth / 2f
+        val centerPx by rememberUpdatedState(constraints.maxWidth / 2f)
         fun offsetFor(index: Int): Float = centerPx - itemCenters[index]
         val measured = itemCenters.none { it.isNaN() }
+        val selectedOffset = if (measured) offsetFor(selectedIndex) else null
 
-        LaunchedEffect(selectedIndex, measured, centerPx) {
-            if (!measured) return@LaunchedEffect
-            val target = offsetFor(selectedIndex)
+        LaunchedEffect(selectedIndex, selectedOffset) {
+            if (selectedOffset == null) return@LaunchedEffect
             if (positioned) {
-                rowOffset.animateTo(target, tween(durationMillis = 220))
+                rowOffset.animateTo(selectedOffset, tween(durationMillis = 220))
             } else {
-                rowOffset.snapTo(target)
+                rowOffset.snapTo(selectedOffset)
                 positioned = true
             }
         }
@@ -2861,9 +2897,11 @@ private fun CaptureModeSwitcher(
                         onDragCancel = { settleDrag() },
                     ) { change, dragAmount ->
                         change.consume()
-                        val min = offsetFor(modes.lastIndex)
-                        val max = offsetFor(0)
-                        scope.launch { rowOffset.snapTo((rowOffset.value + dragAmount).coerceIn(min, max)) }
+                        val minOffset = centerPx - itemCenters.max()
+                        val maxOffset = centerPx - itemCenters.min()
+                        scope.launch {
+                            rowOffset.snapTo((rowOffset.value + dragAmount).coerceIn(minOffset, maxOffset))
+                        }
                     }
                 }
                 .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
@@ -2879,8 +2917,9 @@ private fun CaptureModeSwitcher(
                         blendMode = BlendMode.DstIn,
                     )
                 }
-                .wrapContentWidth(align = Alignment.Start, unbounded = true)
-                .offset { IntOffset(rowOffset.value.roundToInt(), 0) }
+                // Item centers and drag deltas both use physical x coordinates.
+                .wrapContentWidth(align = AbsoluteAlignment.Left, unbounded = true)
+                .absoluteOffset { IntOffset(rowOffset.value.roundToInt(), 0) }
                 .graphicsLayer { alpha = if (positioned) 1f else 0f },
             horizontalArrangement = Arrangement.spacedBy(ModeSwitcherItemSpacing),
             verticalAlignment = Alignment.CenterVertically

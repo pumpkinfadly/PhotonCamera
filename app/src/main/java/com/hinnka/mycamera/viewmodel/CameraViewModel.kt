@@ -3913,7 +3913,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
      */
     fun setShootingMode(mode: CaptureMode, useRaw: Boolean?, ultraHighResolution: Boolean = false) {
         val current = state.value
-        if (!current.canSwitchShootingMode()) return
+        if (!mode.isAvailable || !current.canSwitchShootingMode()) return
         if (ultraHighResolution && (mode != CaptureMode.PHOTO || !current.ultraHighResolutionSupported)) return
         shootingModeSwitchJob?.cancel()
         val standardRaw = useRaw.takeUnless { ultraHighResolution }
@@ -5771,7 +5771,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     exposureBias = captureExposureBias,
                     captureExposureCompensationEv = captureExposureCompensationEv,
                     exportDngWithRawExport = settings.preferences.exportDngWithRawExport,
-                    useDynamicWhiteLevel = captureInfo.useDynamicRawWhiteLevel,
                     rawNoiseProfileId = settings.rawTuningSettings.rawNoiseProfileId,
                     imagingTuningJson = if (isRawCapture) settings.rawTuningImaging.json else null,
                 )
@@ -5925,6 +5924,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         metadata: CapturedFrameMetadata?,
         characteristics: CameraCharacteristics?,
     ): RawStackFrame {
+        val role = when (
+            metadata?.multiFrameCaptureRole
+                ?: (captureResult?.request?.operationTag as? MultiFrameCaptureRole)
+        ) {
+            MultiFrameCaptureRole.SHORT -> RawBurstFrameRole.HIGHLIGHT_SHORT
+            MultiFrameCaptureRole.LONG -> RawBurstFrameRole.SHADOW_LONG
+            else -> RawBurstFrameRole.NORMAL
+        }
         return RawStackFrame(
             image = image,
             sensorTimestampNs = metadata?.sensorTimestampNs ?: image.timestamp,
@@ -5939,7 +5946,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             maximumAnalogSensitivityIso = metadata?.maximumAnalogSensitivityIso ?: 0,
             exposureProduct = metadata?.exposureProduct
                 ?: captureResult?.let(::captureExposureProduct)
-                ?: 1.0,
+                ?: if (role == RawBurstFrameRole.NORMAL) 1.0 else 0.0,
             desiredExposureProduct = if (metadata != null) {
                 metadata.desiredExposureProduct
             } else {
@@ -5960,14 +5967,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     ?.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
                     ?.takeIf { it.size >= 4 }
                     ?.copyOf(4),
-            role = when (
-                metadata?.multiFrameCaptureRole
-                    ?: (captureResult?.request?.operationTag as? MultiFrameCaptureRole)
-            ) {
-                MultiFrameCaptureRole.SHORT -> RawBurstFrameRole.HIGHLIGHT_SHORT
-                MultiFrameCaptureRole.LONG -> RawBurstFrameRole.SHADOW_LONG
-                else -> RawBurstFrameRole.NORMAL
-            },
+            role = role,
             fromRawZsl = metadata?.fromRawZsl == true,
             captureResult = captureResult,
             captureCharacteristics = characteristics,
@@ -6206,7 +6206,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     rawMaxHdrFusionEnabled = rawMaxHdrFusionEnabled,
                     rawMaxSpatialOutputMode = rawSpatialOutputMode,
                     rawMaxMergeMethod = rawMaxMergeMethod,
-                    useDynamicWhiteLevel = captureInfo.useDynamicRawWhiteLevel,
                     rawNoiseProfileId = settings.rawTuningSettings.rawNoiseProfileId,
                     imagingTuning = settings.rawTuningImaging.profile,
                     imagingTuningJson = settings.rawTuningImaging.json,

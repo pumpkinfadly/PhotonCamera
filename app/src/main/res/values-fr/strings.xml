@@ -647,7 +647,8 @@
     <string name="settings_section_professional_mode">Réglages du mode Professionnel</string>
     <string name="settings_section_ultra_high_resolution_mode">Réglages du mode Ultra HD</string>
     <string name="settings_raw_preview_stream">Flux de prévisualisation</string>
-    <string name="settings_raw_preview_stream_description">Source de l’image du viseur en mode Professionnel standard. La prise de vue RAW reste disponible avec la prévisualisation YUV.</string>
+    <string name="settings_raw_preview_stream_description">Source de l’image du viseur en mode Professionnel standard. Le réglage automatique choisit entre RAW et YUV selon le temps de rendu du GPU. La prise de vue RAW reste disponible avec la prévisualisation YUV.</string>
+    <string name="settings_raw_preview_stream_auto">Automatique</string>
     <string name="settings_raw_capture_format">Format RAW</string>
     <string name="settings_raw_capture_format_description">Utilisé pour la prise de vue RAW et le viseur RAW. Le mode automatique essaie RAW12, RAW10 puis RAW_SENSOR. Si le format choisi est indisponible, le mode automatique prend le relais.</string>
     <string name="settings_raw_capture_format_auto">Automatique</string>
@@ -667,7 +668,6 @@
     <string name="settings_photo_preview_stabilization_description">Stabilise le viseur photo grâce au gyroscope. La photo enregistrée n\'est pas modifiée ; caméras arrière uniquement.</string>
     <string name="settings_use_jpg_max">Réduction du bruit multi-image</string>
     <string name="settings_raw_max_spatial_mode">Mode de fusion</string>
-    <string name="settings_raw_max_spatial_mode_description">Spatial permet le bracketing pour préserver les détails dans les hautes lumières et les ombres. Sabre fusionne des images de même exposition pour réduire le bruit.</string>
     <string name="settings_raw_max_mode_sabre">Sabre</string>
     <string name="settings_raw_max_mode_spatial">Spatial</string>
     <string name="settings_use_multiple_exposure">Exposition multiple</string>
@@ -695,7 +695,6 @@
     <string name="settings_hdr_plus_frame_count_description">Avec le bracketing, le réglage à 2 images combine une exposition normale et, si possible, une exposition longue. À partir de 3 images, une exposition courte s\'ajoute.</string>
     <string name="settings_hdr_plus_bracket_exposure">Bracketing d\'exposition</string>
     <string name="settings_hdr_plus_bracket_exposure_description">Combine plusieurs expositions pour préserver les détails dans les hautes lumières et les ombres.</string>
-    <string name="settings_hdr_plus_bracket_exposure_sabre_disabled">Sabre ne prend pas en charge le bracketing. Sélectionnez Spatial pour l\'activer.</string>
     <string name="settings_hdr_plus_long_frame_ev">Exposition de l\'image longue</string>
     <string name="settings_hdr_plus_long_frame_ev_description">Décalage d\'exposition par rapport à l\'image normale. Les limites d\'obturation et d\'ISO du capteur s\'appliquent toujours.</string>
     <string name="settings_hdr_plus_short_frame_ev">Exposition de l\'image courte</string>

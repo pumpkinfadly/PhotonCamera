@@ -3096,7 +3096,6 @@ object GalleryManager {
         exposureBias: Float? = null,
         captureExposureCompensationEv: Float = 0f,
         exportDngWithRawExport: Boolean = false,
-        useDynamicWhiteLevel: Boolean = false,
         rawNoiseProfileId: String? = null,
         imagingTuningJson: String? = null,
     ) = withContext(Dispatchers.IO + DngCaptureDiagnostics.context(photoId)) {
@@ -3202,7 +3201,6 @@ object GalleryManager {
                 userExposureBias = exposureBias,
                 captureExposureCompensationEv = captureExposureCompensationEv,
                 sourceFormat = image.sourceFormat,
-                useDynamicWhiteLevel = useDynamicWhiteLevel,
             ).let(physicalRawCrop::rebase).copy(
                 exposureCompensation = captureExposureCompensationEv,
                 photonImagingTuning = captureImagingTuning,
@@ -3644,7 +3642,6 @@ object GalleryManager {
         exposureBias: Float? = null,
         captureExposureCompensationEv: Float = 0f,
         exportDngWithRawExport: Boolean = false,
-        useDynamicWhiteLevel: Boolean = false,
         rawNoiseProfileId: String? = null,
         imagingTuningJson: String? = null,
     ) {
@@ -3685,7 +3682,6 @@ object GalleryManager {
                     exposureBias = exposureBias,
                     captureExposureCompensationEv = captureExposureCompensationEv,
                     exportDngWithRawExport = exportDngWithRawExport,
-                    useDynamicWhiteLevel = useDynamicWhiteLevel,
                     rawNoiseProfileId = rawNoiseProfileId,
                     imagingTuningJson = imagingTuningJson,
                 )
@@ -4229,7 +4225,6 @@ object GalleryManager {
         rawMaxHdrFusionEnabled: Boolean = true,
         rawMaxSpatialOutputMode: MgcSpatialOutputMode = MgcSpatialOutputMode.BAYER,
         rawMaxMergeMethod: MgcMergeMethod = MgcMergeMethod.SPATIAL_BAYER,
-        useDynamicWhiteLevel: Boolean = false,
         rawNoiseProfileId: String,
         imagingTuning: PhotonImagingProfile,
         imagingTuningJson: String,
@@ -4285,7 +4280,6 @@ object GalleryManager {
                 captureExposureCompensationEv = captureExposureCompensationEv,
                 colorSpace = RawDemosaicProcessor.getInstance().getRawColorSpace(),
                 sourceFormat = images[0].sourceFormat,
-                useDynamicWhiteLevel = useDynamicWhiteLevel,
             ).let(physicalRawCrop::rebase).copy(
                 exposureCompensation = captureExposureCompensationEv,
             )
@@ -4390,7 +4384,6 @@ object GalleryManager {
                         captureExposureCompensationEv = captureExposureCompensationEv,
                         colorSpace = RawColorSpace.ProPhoto,
                         sourceFormat = image.sourceFormat,
-                        useDynamicWhiteLevel = useDynamicWhiteLevel,
                         includeLensShadingMap = applyRawLensShading,
                     ).let(meteringCrop::rebase)
                     val meteringMetadata = frameMetadata.copy(
@@ -5588,7 +5581,6 @@ object GalleryManager {
         rawMaxHdrFusionEnabled: Boolean = true,
         rawMaxSpatialOutputMode: MgcSpatialOutputMode = MgcSpatialOutputMode.BAYER,
         rawMaxMergeMethod: MgcMergeMethod = MgcMergeMethod.SPATIAL_BAYER,
-        useDynamicWhiteLevel: Boolean = false,
         rawNoiseProfileId: String,
         imagingTuning: PhotonImagingProfile,
         imagingTuningJson: String,
@@ -5639,7 +5631,6 @@ object GalleryManager {
                     rawMaxHdrFusionEnabled = rawMaxHdrFusionEnabled,
                     rawMaxSpatialOutputMode = rawMaxSpatialOutputMode,
                     rawMaxMergeMethod = rawMaxMergeMethod,
-                    useDynamicWhiteLevel = useDynamicWhiteLevel,
                     rawNoiseProfileId = rawNoiseProfileId,
                     imagingTuning = imagingTuning,
                     imagingTuningJson = imagingTuningJson,
@@ -6526,14 +6517,19 @@ object GalleryManager {
             ?.rawToneMappingParameters
             ?.normalized()
             ?: rawToneMappingParameters.normalized()
-        val embeddedProfiles = if (isDng) {
-            DngEmbeddedProfile.readAllFrom(dngFile)
-        } else {
-            emptyList()
+        if (!isDng) {
+            return copy(
+                rawAutoExposure = false,
+                rawToneMappingParameters = globalToneMappingParameters.withPhotonHdr(false),
+            )
         }
-        val embeddedPhotonProfile = embeddedProfiles
-            .firstOrNull { it.isPhotonHdr && it.hasProfileGainTableMap }
-        val importedHdrProperties = if (embeddedPhotonProfile != null) {
+
+        // The primary profile is read first, followed by its alternate profiles.
+        val embeddedProfiles = DngEmbeddedProfile.readAllFrom(dngFile)
+        val embeddedProfile = embeddedProfiles.firstOrNull {
+            it.hasProfileGainTableMap || it.profile?.toneCurve?.isValid == true
+        } ?: embeddedProfiles.firstOrNull()
+        val importedHdrProperties = if (embeddedProfile?.isPhotonHdr == true && embeddedProfile.hasProfileGainTableMap) {
             val summary = runCatching {
                 DngCameraRawProfileXmp.readSceneExposureSummary(
                     ExifInterface(dngFile).getAttribute(ExifInterface.TAG_XMP),
@@ -6543,40 +6539,18 @@ object GalleryManager {
         } else {
             customProperties
         }
-        val embeddedProfile = embeddedProfiles.asSequence()
-            .filterNot { it.isPhotonHdr }
-            .filter { it.hasProfileGainTableMap || it.profile?.toneCurve?.isValid == true }
-            .sortedBy { it.id != DngEmbeddedProfile.PRIMARY_PROFILE_ID }
-            .firstOrNull()
-        val importedAdaptiveToneMapping = when {
-            embeddedPhotonProfile?.isGoogleLtm == true ->
-                globalToneMappingParameters.withAdaptiveExposureMode(RawAdaptiveExposureMode.GOOGLE_LTM)
-            embeddedPhotonProfile?.isQualcommAdrc == true ->
-                globalToneMappingParameters.withAdaptiveExposureMode(RawAdaptiveExposureMode.QUALCOMM_ADRC)
-            embeddedPhotonProfile != null -> globalToneMappingParameters.withPhotonHdr(true)
-            // Keep the camera's local tone map together with its profile curve and exposure.
-            // A global ADRC setting would otherwise rebuild the map when the DNG is opened.
-            embeddedProfile?.hasProfileGainTableMap == true ->
-                globalToneMappingParameters.withAdaptiveExposureMode(RawAdaptiveExposureMode.OFF)
-            else -> globalToneMappingParameters.withPhotonHdr(false)
-        }
-        val importedToneMappingParameters = if (embeddedProfile != null) {
-            importedAdaptiveToneMapping.withProfileToneMapMode(RawProfileToneMapMode.Profile)
-        } else {
-            importedAdaptiveToneMapping
-        }
+        val importedToneMappingParameters = globalToneMappingParameters
+            .withAdaptiveExposureMode(RawAdaptiveExposureMode.OFF)
+            .withProfileToneMapMode(
+                if (embeddedProfile != null) RawProfileToneMapMode.Profile else RawProfileToneMapMode.Default,
+            )
         PLog.d(
             TAG,
-            "Applying RAW tone defaults to imported RAW: " +
+            "Applying tone defaults to imported DNG: " +
                 "profile=${importedToneMappingParameters.profileToneMapMode} " +
                 "embeddedProfile=${embeddedProfile?.profileName ?: "none"} " +
-                "embeddedPhotonPgtm=${embeddedPhotonProfile?.id ?: "none"} " +
-                "adaptiveExposure=${importedToneMappingParameters.adaptiveExposureMode} " +
-                "dng=$isDng activation=${when {
-                    embeddedPhotonProfile != null -> "embedded-photon-pgtm"
-                    embeddedProfile != null -> "embedded-profile"
-                    else -> "manual-only"
-                }}"
+                "embeddedPgtm=${embeddedProfile?.hasProfileGainTableMap == true} " +
+                "adaptiveExposure=${importedToneMappingParameters.adaptiveExposureMode}"
         )
         return copy(
             rawEmbeddedDngProfileId = embeddedProfile?.id,
@@ -6729,6 +6703,8 @@ object GalleryManager {
                             rawHncsFilmCurveMode = updatedMetadata.rawHncsFilmCurveMode,
                             rawRenderingEngine = updatedMetadata.rawRenderingEngine,
                             rawToneMappingParameters = updatedMetadata.rawToneMappingParameters,
+                            photonHdrRatio = RawPhotonHdrMetadata.read(updatedMetadata.customProperties),
+                            photonSourceToShortGain = RawPhotonHdrMetadata.readFinalShortGain(updatedMetadata.customProperties),
                             rawCfaCorrectionMode = updatedMetadata.rawCfaCorrectionMode,
                             rawBlackBorderCrop = updatedMetadata.rawBlackBorderCrop,
                             rawOutputScale = RawOutputScaling.read(updatedMetadata.customProperties),
