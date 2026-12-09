@@ -108,6 +108,7 @@ import com.hinnka.mycamera.model.CameraPreset
 import com.hinnka.mycamera.model.ColorRecipeParams
 import com.hinnka.mycamera.model.LutSelectorMode
 import com.hinnka.mycamera.model.EffectParams
+import com.hinnka.mycamera.model.toEffectParams
 import com.hinnka.mycamera.raw.SpectralFilmSelection
 import com.hinnka.mycamera.ui.components.*
 import com.hinnka.mycamera.utils.OrientationObserver
@@ -1048,10 +1049,9 @@ fun CameraScreen(
 
         val topBar = @Composable {
             // 是否有画面效果处于开启状态（LUT/独立效果/边框），用于高亮一键关闭按钮
-            val currentEffectParamsForEffects by viewModel.currentEffectParams.collectAsState()
             val effectsActive = currentLutId != "none" ||
                 viewModel.currentFrameId != null ||
-                !currentEffectParamsForEffects.isDefault()
+                !currentLutLook.recipe.toEffectParams().isDefault()
             val targetLensType = if (state.currentLensType == LensType.FRONT) LensType.BACK_MAIN else LensType.FRONT
             CameraTopBar(
                 captureMode = state.captureMode,

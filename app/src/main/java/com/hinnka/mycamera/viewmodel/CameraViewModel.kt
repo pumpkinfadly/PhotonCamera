@@ -4334,17 +4334,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
      * 不触碰各 LUT 自己的色彩配方（对比度/曲线等编辑保留）。
      */
     fun disableAllEffects() {
-        if (currentLutId.value != "none") setLut(null)
+        if (currentLutLook.value.id != "none") setLut(null)
         viewModelScope.launch {
             // 复位 "none" 槽位里的独立效果（当前预览/成片使用的正是该槽位）。
             val noneRecipe = contentRepository.lutManager.loadColorRecipeParams("none")
-            if (!EffectParams.DEFAULT.applyTo(noneRecipe).let { it == noneRecipe }) {
-                contentRepository.lutManager.saveColorRecipeParams(
-                    "none",
-                    EffectParams.DEFAULT.applyTo(noneRecipe)
-                )
+            val resetRecipe = EffectParams.DEFAULT.applyTo(noneRecipe)
+            if (resetRecipe != noneRecipe) {
+                contentRepository.lutManager.saveColorRecipeParams("none", resetRecipe)
             }
-            userPreferencesRepository.update { activeEffectParams = EffectParams.DEFAULT }
+            // 该槽位正在预览时重新加载，令复位立即生效。
+            val look = currentLutLook.value
+            if (look.id == "none" && !look.fromPreset) {
+                applyLut(CameraLookSelection.None)
+            }
         }
         setFrame(null)
     }
