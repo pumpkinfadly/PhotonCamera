@@ -27,7 +27,7 @@ Folder khusus untuk mendokumentasikan semua perubahan optimisasi pada fork ini
 | 2026-11-07 | [Zoom control: label x + chip 0.5x/1x/2x](2026-11-07-zoom-control.md) | `cf9ff1d3b` |
 | 2026-11-07 | [Film Library → LUT on-demand](2026-11-07-film-library-lut.md) | `466cadfc8` |
 | 2026-11-18 | [Merge upstream ecab71a7f (11 commit)](2026-11-18-merge-upstream-ecab71a7f.md) | `0acb10329` |
-| 2026-12-08 | [Merge upstream 7d929e9b2 (131 commit, 1.29.3.1)](2026-12-08-merge-upstream-7d929e9b2.md) | `ee3d4d5ed` |
+| 2026-12-08 | [Merge upstream 7d929e9b2 (131 commit, 1.29.3.1) + catch-up 1.29.3.2](2026-12-08-merge-upstream-7d929e9b2.md) | `ee3d4d5ed` `7fdb820c8` |
 
 ## Kandidat berikutnya (belum dikerjakan)
 

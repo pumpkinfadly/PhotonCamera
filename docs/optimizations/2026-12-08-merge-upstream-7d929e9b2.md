@@ -72,3 +72,26 @@ Fitur utama upstream:
 - Worktree `PhotonCamera-upstream` (`upstream-build`) masih di `51a38020d`;
   rebuild APK upstream pembanding belum dilakukan.
 - `dist/PhotonCamera-upstream-default-release.apk` belum diperbarui.
+
+---
+
+## Revisi 2026-12-09 — catch-up `2f7d3d7b2` (1.29.3.2) + build dua APK
+
+**Commit:** `7fdb820c8` — Merge remote-tracking branch 'origin/main' into personal/optimize
+
+Upstream maju 9 commit (`7d929e9b2..2f7d3d7b2`, versionCode 178 / 1.29.3.2):
+exposure bracketing untuk Sabre merge, RAW preview stream auto-select via
+GPU benchmark, virtual aperture dial di viewfinder, portrait capture mode
+disable via flag, YUV preview renderer unification, static RAW white level,
+normalisasi LinearRaw DNG, VIDEO sebelum PHOTO, `bump`.
+
+- Merge **0 konflik**. Build personal `assembleDefaultRelease` SUCCESS
+  (4m 43s) → **70.07 MB**.
+- Worktree upstream (`upstream-build`) di-reset ke `2f7d3d7b2`, patch
+  build-only (suffix `.upstream` + label) diterapkan ulang, build SUCCESS
+  (5m 52s) → **70.68 MB**.
+- Metadata terverifikasi:
+  - personal: `com.hinnka.mycamera` / 178 / `1.29.3.2` / label "Photon Camera"
+  - upstream: `com.hinnka.mycamera.upstream` / 178 / `1.29.3.2-upstream` /
+    label "Photon Camera Upstream"
+- Keduanya disalin ke `dist/`. Belum di-install (menunggu permintaan).
