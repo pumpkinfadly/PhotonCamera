@@ -1,9 +1,11 @@
 package com.hinnka.mycamera.ui.settings
 
 import com.hinnka.mycamera.ui.prefs.rememberUserPreferencesRepository
+import com.hinnka.mycamera.data.CameraUiStyle
 import com.hinnka.mycamera.data.UserPreferences
 import com.hinnka.mycamera.ui.prefs.preferenceValue
 import com.hinnka.mycamera.ui.components.AppModalBottomSheet
+import com.hinnka.mycamera.ui.theme.LocalCameraUiStyle
 
 import android.content.Context
 import android.content.Intent
@@ -106,7 +108,6 @@ import com.hinnka.mycamera.processor.DenoiseStrength
 import com.hinnka.mycamera.processor.MgcRawMaxMode
 import com.hinnka.mycamera.raw.RawAdaptiveExposureMode
 import com.hinnka.mycamera.raw.RawColorCalibrationMode
-import com.hinnka.mycamera.raw.RawNoiseProfileManager
 import com.hinnka.mycamera.raw.RawOutputUpscaleMode
 import com.hinnka.mycamera.raw.RawSceneExposureMath
 import androidx.core.net.toUri
@@ -500,16 +501,12 @@ fun SettingsScreen(
     } else {
         emptyList()
     }
-    fun editRawTuning(transform: (RawTuningOverride) -> RawTuningOverride) {
+    fun editRawTuning(scopeId: String?, transform: (RawTuningOverride) -> RawTuningOverride) {
         preferencesRepository.updateAsync {
-            this.rawTuningConfiguration = this.rawTuningConfiguration.edit(editingRawTuningLensId, transform)
+            this.rawTuningConfiguration = this.rawTuningConfiguration.edit(scopeId, transform)
         }
     }
-    fun editProRawTuning(transform: (RawTuningOverride) -> RawTuningOverride) {
-        preferencesRepository.updateAsync {
-            this.rawTuningConfiguration = this.rawTuningConfiguration.edit(null, transform)
-        }
-    }
+    fun editProRawTuning(transform: (RawTuningOverride) -> RawTuningOverride) = editRawTuning(null, transform)
     var isRawSliderAdjusting by remember { mutableStateOf(false) }
     var mainCameraIdOptions by remember { mutableStateOf<List<String>>(emptyList()) }
     var macroCameraIdOptions by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -1062,24 +1059,41 @@ fun SettingsScreen(
     }
     val settingsScrollState = if (selectedPage == null) overviewScrollState else detailScrollState
 
+    val isM3Style = LocalCameraUiStyle.current == CameraUiStyle.MATERIAL3
+    val m3ColorScheme = MaterialTheme.colorScheme
     CompositionLocalProvider(LocalRippleConfiguration provides settingsRippleConfiguration) {
         Column(
             modifier = modifier
                 .fillMaxSize()
-                .background(SettingsBackgroundColor)
-                .paint(backgroundPainter, contentScale = ContentScale.Crop)
-                .background(SettingsBackgroundScrim)
+                .then(
+                    if (isM3Style) {
+                        Modifier.background(m3ColorScheme.surface)
+                    } else {
+                        Modifier
+                            .background(SettingsBackgroundColor)
+                            .paint(backgroundPainter, contentScale = ContentScale.Crop)
+                            .background(SettingsBackgroundScrim)
+                    }
+                )
                 .navigationBarsPadding()
         ) {
             // 顶部标题栏
             TopAppBar(
                 title = {
-                    Text(
-                        text = screenTitle,
-                        color = Color.White,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Medium
-                    )
+                    if (isM3Style) {
+                        Text(
+                            text = screenTitle,
+                            color = m3ColorScheme.onSurface,
+                            style = MaterialTheme.typography.titleLarge
+                        )
+                    } else {
+                        Text(
+                            text = screenTitle,
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
                 },
                 navigationIcon = {
                     IconButton(
@@ -1095,12 +1109,12 @@ fun SettingsScreen(
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = stringResource(R.string.back),
-                            tint = Color.White
+                            tint = if (isM3Style) m3ColorScheme.onSurface else Color.White
                         )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color.Transparent
+                    containerColor = if (isM3Style) m3ColorScheme.surface else Color.Transparent
                 )
             )
 
@@ -2317,6 +2331,33 @@ fun SettingsScreen(
                             },
                         )
 
+                        if (effectiveExposureMode == RawAdaptiveExposureMode.GOOGLE_LTM) {
+                            HorizontalDivider(
+                                color = Color.White.copy(alpha = 0.1f),
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+                            SwitchSettingItem(
+                                title = stringResource(R.string.settings_google_ltm_dehaze),
+                                description = stringResource(R.string.settings_google_ltm_dehaze_description),
+                                checked = userPreferences.googleLtmDehazeEnabled,
+                                onCheckedChange = { enabled ->
+                                    preferencesRepository.updateAsync { googleLtmDehazeEnabled = enabled }
+                                },
+                            )
+                            HorizontalDivider(
+                                color = Color.White.copy(alpha = 0.1f),
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+                            SwitchSettingItem(
+                                title = stringResource(R.string.settings_google_ltm_dha),
+                                description = stringResource(R.string.settings_google_ltm_dha_description),
+                                checked = userPreferences.googleLtmDhaEnabled,
+                                onCheckedChange = { enabled ->
+                                    preferencesRepository.updateAsync { googleLtmDhaEnabled = enabled }
+                                },
+                            )
+                        }
+
                         if (effectiveExposureMode != RawAdaptiveExposureMode.OFF) {
                             HorizontalDivider(
                                 color = Color.White.copy(alpha = 0.1f),
@@ -2472,13 +2513,32 @@ fun SettingsScreen(
                         )
 
                         if (availableRawNoiseProfiles.isNotEmpty()) {
+                            val cameras = state.availableCameras.distinctBy { it.cameraId }
+                            val profileIdsByLens = cameras.mapNotNull { camera ->
+                                val lensId = camera.cameraId
+                                rawTuningConfiguration.lenses[lensId]?.rawNoiseProfileId?.let { lensId to it }
+                            }.toMap()
+                            val inheritedProfileIdsByLens = cameras.associate { camera ->
+                                val lensId = camera.cameraId
+                                val inherited = if (lensId in profileIdsByLens) {
+                                    rawTuningConfiguration.edit(lensId) { it.copy(rawNoiseProfileId = null) }
+                                } else {
+                                    rawTuningConfiguration
+                                }
+                                lensId to inherited.settingsForLens(lensId, camera.sensorSizeGroup).rawNoiseProfileId
+                            }
+
                             RawNoiseProfileSelector(
-                                selectedProfileId = proRawTuningValues.rawNoiseProfileId
-                                    .takeIf { id -> availableRawNoiseProfiles.any { it.id == id } }
-                                    ?: RawNoiseProfileManager.DEFAULT_PROFILE_ID,
+                                selectedProfileId = proRawTuningValues.rawNoiseProfileId,
+                                profileIdsByLens = profileIdsByLens,
+                                inheritedProfileIdsByLens = inheritedProfileIdsByLens,
+                                lensOptions = rawDcpLensOptions(cameras),
                                 availableProfiles = availableRawNoiseProfiles,
                                 onSelectProfile = { profileId ->
                                     editProRawTuning { it.copy(rawNoiseProfileId = profileId) }
+                                },
+                                onSelectLensProfile = { lensId, profileId ->
+                                    editRawTuning(lensId) { it.copy(rawNoiseProfileId = profileId) }
                                 },
                                 onImportProfile = {
                                     importRawNoiseProfileLauncher.launch(arrayOf("*/*"))
@@ -2692,7 +2752,7 @@ fun SettingsScreen(
                         values = rawTuningValues,
                         resetValues = rawTuningResetValues,
                         currentOverride = rawTuningLensId?.let(rawTuningConfiguration.lenses::get),
-                        onEdit = ::editRawTuning,
+                        onEdit = { editRawTuning(editingRawTuningLensId, it) },
                         onResetCommon = {
                             preferencesRepository.updateAsync {
                                 RawTuningConfiguration.reloadBundled(context.applicationContext)
@@ -2811,20 +2871,40 @@ fun SettingsScreen(
                         title = stringResource(R.string.settings_section_interface),
                         showTitle = false
                     ) {
-                        AppLanguageSetting()
+                        UiStyleSetting(
+                            currentStyle = userPreferences.uiStyle,
+                            useDynamicColor = userPreferences.useDynamicColor,
+                            onStyleSelected = { style ->
+                                preferencesRepository.updateAsync { this.uiStyle = style }
+                            },
+                            onDynamicColorChange = { enabled ->
+                                preferencesRepository.updateAsync { this.useDynamicColor = enabled }
+                            }
+                        )
 
                         HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.1f),
+                            color = if (isM3Style) m3ColorScheme.outlineVariant.copy(alpha = 0.6f)
+                            else Color.White.copy(alpha = 0.1f),
                             modifier = Modifier.padding(vertical = 12.dp)
                         )
 
-                        BackgroundSetting(
-                            viewModel = viewModel,
-                            modifier = Modifier.padding(bottom = 16.dp)
-                        )
+                        AppLanguageSetting()
+
+                        if (!isM3Style) {
+                            HorizontalDivider(
+                                color = Color.White.copy(alpha = 0.1f),
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+
+                            BackgroundSetting(
+                                viewModel = viewModel,
+                                modifier = Modifier.padding(bottom = 16.dp)
+                            )
+                        }
 
                         HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.1f),
+                            color = if (isM3Style) m3ColorScheme.outlineVariant.copy(alpha = 0.45f)
+                            else Color.White.copy(alpha = 0.1f),
                             modifier = Modifier.padding(vertical = 12.dp)
                         )
 
@@ -3544,11 +3624,15 @@ fun SettingsSection(
     onToggleExpand: () -> Unit = {},
     content: @Composable ColumnScope.() -> Unit
 ) {
+    val isM3Style = LocalCameraUiStyle.current == CameraUiStyle.MATERIAL3
+    val colorScheme = MaterialTheme.colorScheme
+    val sectionShape = RoundedCornerShape(if (isM3Style) 24.dp else 12.dp)
+
     Column(modifier = modifier) {
         if (showTitle && !isExpandable) {
             Text(
                 text = title,
-                color = Color.White.copy(alpha = 0.6f),
+                color = if (isM3Style) colorScheme.primary else Color.White.copy(alpha = 0.6f),
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
                 modifier = Modifier.padding(bottom = 12.dp)
@@ -3558,8 +3642,8 @@ fun SettingsSection(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color.White.copy(alpha = 0.05f))
+                .clip(sectionShape)
+                .background(if (isM3Style) colorScheme.surfaceContainerLow else Color.White.copy(alpha = 0.05f))
         ) {
             if (isExpandable) {
                 Row(

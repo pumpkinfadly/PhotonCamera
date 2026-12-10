@@ -987,6 +987,10 @@
     <string name="settings_raw_profile_tone_map_oppo_master">OPPO Master</string>
     <string name="settings_raw_photon_hdr">Dynamic Range Optimization</string>
     <string name="settings_raw_photon_hdr_edit_description">Apply HDRNet dynamic range optimization to this imported RAW. Off by default.</string>
+    <string name="settings_google_ltm_dehaze">Dehaze</string>
+    <string name="settings_google_ltm_dehaze_description">Adjusts the black point in shadows to reduce haze.</string>
+    <string name="settings_google_ltm_dha">Dynamic Highlight Adjustment</string>
+    <string name="settings_google_ltm_dha_description">Automatically adjusts highlight brightness based on the scene.</string>
     <string name="settings_raw_adaptive_exposure_mode">Dynamic Range Optimization</string>
     <string name="settings_raw_adaptive_exposure_mode_description">Adjusts exposure and local tones in the professional viewfinder and when developing RAW photos.</string>
     <string name="settings_raw_adaptive_exposure_mode_qualcomm_adrc">Qualcomm ADRC</string>
@@ -1295,7 +1299,7 @@
     <string name="settings_raw_tuning_delete_failed">Could not delete the configuration file</string>
     <string name="settings_raw_tuning_missing_profiles">Configuration file imported. Unavailable noise profiles use the default calibration until installed.</string>
     <string name="settings_raw_tuning_profile_unavailable">Noise profile unavailable (%1$s). Using the default calibration.</string>
-    <string name="settings_raw_tuning_inherit_noise_profile">Use common noise profile</string>
+    <string name="settings_raw_tuning_inherit_noise_profile">Use inherited model (%1$s)</string>
     <string name="settings_raw_max_default_sharpening_description">Set how much fine detail is sharpened during development.</string>
     <string name="settings_raw_group_development">Rendering &amp; Color</string>
     <string name="settings_raw_group_capture_output">Output</string>
@@ -1633,4 +1637,24 @@
     <string name="frequent_filters">Frequent</string>
     <string name="camera_looks_more">More</string>
     <string name="camera_looks_collapse">Collapse</string>
+    <!-- Material 3 UI Style -->
+    <string name="settings_ui_style">Interface Style</string>
+    <string name="settings_ui_style_description">Choose between the classic camera layout and the Material 3 design system</string>
+    <string name="settings_ui_style_classic">Classic</string>
+    <string name="settings_ui_style_classic_desc">Tactile viewfinder &amp; frosted glass panels</string>
+    <string name="settings_ui_style_material3">Material 3</string>
+    <string name="settings_ui_style_material3_desc">Tonal surfaces, dynamic color &amp; expressive controls</string>
+    <string name="settings_m3_dynamic_color">Dynamic Color (Material You)</string>
+    <string name="settings_m3_dynamic_color_description">Generate Material 3 tonal colors from your system wallpaper; turn off to derive from Accent Color</string>
+    <string name="m3_quick_settings_title">Quick Settings</string>
+    <string name="m3_quick_settings_section_composition">Composition &amp; Format</string>
+    <string name="m3_quick_settings_section_video">Video Encoding</string>
+    <string name="m3_quick_settings_section_capture">Capture &amp; Assist</string>
+    <string name="m3_quick_settings_section_tools">Tools &amp; Library</string>
+    <string name="m3_camera_macro">Macro</string>
+    <string name="m3_camera_pause_recording">Pause recording</string>
+    <string name="m3_camera_resume_recording">Resume recording</string>
+    <string name="onboarding_ui_style_title">Choose Your Interface</string>
+    <string name="onboarding_ui_style_subtitle">Pick your preferred camera style and theme color. You can change this anytime in Settings.</string>
+    <string name="onboarding_ui_style_continue">Get Started</string>
 </resources>

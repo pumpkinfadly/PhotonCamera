@@ -71,6 +71,7 @@ fun ZoomControlBar(
     onZoomStopClick: (Float) -> Unit,
     onLensSwitch: (String) -> Unit,
     onMeteringModeChange: (MeteringMode) -> Unit,
+    trailingAction: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val displayMode by viewModel.zoomDisplayMode.collectAsState()
@@ -262,12 +263,16 @@ fun ZoomControlBar(
             exit = fadeOut() + shrinkHorizontally(),
             modifier = Modifier.align(Alignment.CenterEnd)
         ) {
-            MeteringModeButton(
-                mode = cameraState.meteringMode,
-                onModeChange = onMeteringModeChange,
-                enabled = !cameraState.videoRecordingState.isRecording &&
-                    !cameraState.videoRecordingState.isProcessing
-            )
+            if (trailingAction != null) {
+                trailingAction()
+            } else {
+                MeteringModeButton(
+                    mode = cameraState.meteringMode,
+                    onModeChange = onMeteringModeChange,
+                    enabled = !cameraState.videoRecordingState.isRecording &&
+                        !cameraState.videoRecordingState.isProcessing
+                )
+            }
         }
 
         // Zoom Ruler (Center)
