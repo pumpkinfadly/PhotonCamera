@@ -95,3 +95,37 @@ normalisasi LinearRaw DNG, VIDEO sebelum PHOTO, `bump`.
   - upstream: `com.hinnka.mycamera.upstream` / 178 / `1.29.3.2-upstream` /
     label "Photon Camera Upstream"
 - Keduanya disalin ke `dist/`. Belum di-install (menunggu permintaan).
+
+---
+
+## Revisi 2026-12-10 — `3471754a4` (M3 UI + Google LTM dehaze)
+
+**Commit:** `09192810b` — Merge remote-tracking branch 'origin/main' into personal/optimize
+
+Upstream maju 6 commit (`2f7d3d7b2..3471754a4`), **0 konflik**:
+
+- `27a0d2ebe` Material 3 camera UI style + dynamic color — 8 file baru di
+  `ui/camera/m3/` (~5.900 baris: `M3CameraScreenContent`, `M3CameraTopBar`,
+  `M3CaptureDock`, `M3ZoomControlBar`, `M3LookPanel`, `M3ParameterControls`,
+  quick settings sheet) + `UiStyleSetting`/`UiStyleOnboardingScreen`,
+  `M3ColorScheme`, `M3DesignTokens`. **Opt-in lewat setting**; legacy
+  `CameraScreen` tetap default.
+- `5b1e90c7c` focus scale logaritmik + EV step minimum di `ParameterRuler`.
+- `0e921efc6` pemilihan/noise profile RAW per-lensa di settings.
+- `c9679ebd2` refine layout capture dock.
+- `b80feeab2` fix blending highlight Bento + kalibrasi radiometric ratio.
+- `3471754a4` Dehaze + DHA support Google LTM (`RawGoogleLtmDehazeGl` baru).
+
+Dampak:
+- Personal build SUCCESS (4m 29s) → **70.40 MB**.
+- Upstream worktree reset ke `3471754a4` + patch build-only (`.upstream`),
+  build SUCCESS setelah retry (daemon Gradle crash sekali di fase R8;
+  restart daemon → sukses 1m 26s incremental) → **71.03 MB**.
+- Metadata: personal `com.hinnka.mycamera` / 178 / `1.29.3.2`;
+  upstream `com.hinnka.mycamera.upstream` / 178 / `1.29.3.2-upstream`.
+- Fitur personal tetap di jalur legacy (`CameraScreen` lama): chip zoom
+  per-lens, dual mm/x, disable-effects, video logical session, LUT preview
+  grid. **M3 UI punya zoom bar sendiri** (`M3ZoomControlBar`) — fitur zoom
+  personal belum diport ke sana; legacy tetap default.
+- Versi tetap 178 / 1.29.3.2 (upstream tidak bump di batch ini).
+- Keduanya disalin ke `dist/`; belum di-install.
