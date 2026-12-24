@@ -3,7 +3,6 @@ package com.hinnka.mycamera.model
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
-import com.hinnka.mycamera.camera.AspectRatio
 import com.hinnka.mycamera.raw.HncsFilmCurveMode
 import com.hinnka.mycamera.raw.HncsRenderIntent
 import com.hinnka.mycamera.raw.HncsProfileManager
@@ -12,7 +11,6 @@ import com.hinnka.mycamera.raw.CanonPictureStyle
 import com.hinnka.mycamera.raw.RawRenderingEngine
 import com.hinnka.mycamera.raw.RawDenoiseDefaults
 import com.hinnka.mycamera.raw.RawSharpeningDefaults
-import com.hinnka.mycamera.raw.RawProcessingPreferences
 import com.hinnka.mycamera.raw.RawToneMappingParameters
 
 /**
@@ -54,11 +52,11 @@ internal object CameraPresetJsonCodec {
             lutId = obj.stringOrNull("lutId"),
             colorRecipe = parseColorRecipe(obj.get("colorRecipe")),
             effects = parseEffects(obj.get("effects")),
-            aspectRatio = parseAspectRatio(obj.stringOrNull("aspectRatio")),
-            ultraHdrGainMapEnabled = obj.boolean("ultraHdrGainMapEnabled", false),
             frameId = obj.stringOrNull("frameId"),
             rawDcpId = obj.stringOrNull("rawDcpId"),
             rawDcpIdsByLens = parseRawDcpIdsByLens(obj.get("rawDcpIdsByLens")),
+            rawCalibrationDcpId = obj.stringOrNull("rawCalibrationDcpId"),
+            rawCalibrationDcpIdsByLens = parseRawDcpIdsByLens(obj.get("rawCalibrationDcpIdsByLens")),
             rawHncsProfileId = HncsProfileManager.DEFAULT_PROFILE_ID,
             rawHncsRenderIntent = HncsRenderIntent.Standard.assetValue,
             rawHncsFilmCurveMode = HncsFilmCurveMode.fromPersistedValue(
@@ -98,6 +96,7 @@ internal object CameraPresetJsonCodec {
             rawHncsColorMatchingEnabled = obj.boolean("rawHncsColorMatchingEnabled", true),
             rawCanonUseR5ColorMatrix = obj.boolean("rawCanonUseR5ColorMatrix", false),
             rawLeicaUseM9ColorMatrix = obj.boolean("rawLeicaUseM9ColorMatrix", false),
+            rawOppoMasterVignetteEnabled = obj.boolean("rawOppoMasterVignetteEnabled", true),
             rawAgxBlackRelativeExposure = obj.float(
                 "rawAgxBlackRelativeExposure",
                 RawToneMappingParameters.AGX_BLACK_RELATIVE_EXPOSURE_DEFAULT,
@@ -116,26 +115,17 @@ internal object CameraPresetJsonCodec {
                 "rawFilmicWhiteRelativeExposure",
                 RawToneMappingParameters.FILMIC_WHITE_RELATIVE_EXPOSURE_DEFAULT,
             ),
-            rawOppoMasterToneMap = obj.boolean("rawOppoMasterToneMap", false),
+            rawFilmToneMap = obj.boolean("rawFilmToneMap", false),
             rawSpectralFilmStock = obj.stringOrNull("rawSpectralFilmStock"),
             rawSpectralFilmPrint = obj.stringOrNull("rawSpectralFilmPrint"),
             rawFotufilmDocument = obj.stringOrNull("rawFotufilmDocument"),
-            rawDROMode = parseDroMode(obj.stringOrNull("rawDROMode")),
             rawBaselineLutId = obj.stringOrNull("rawBaselineLutId"),
             isBuiltIn = obj.boolean("isBuiltIn", false)
         ).normalizedForPersistence()
     }
 
-    private fun parseAspectRatio(value: String?): String {
-        return value?.let { AspectRatio.valueOfOrNull(it)?.name } ?: AspectRatio.RATIO_4_3.name
-    }
-
     private fun parseRawRenderingEngine(value: String?): String {
         return RawRenderingEngine.fromPersistedName(value).name
-    }
-
-    private fun parseDroMode(value: String?): String {
-        return RawProcessingPreferences.DROMode.fromPersistedName(value).name
     }
 
     private fun parseRawDcpIdsByLens(element: JsonElement?): Map<String, String?> {

@@ -13,6 +13,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CaptureResult
 import android.net.Uri
+import android.util.Size
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
@@ -74,9 +75,6 @@ import com.hinnka.mycamera.preview.EyeFocusPreviewFrame
 import com.hinnka.mycamera.preview.PreviewEyeFocusProcessor
 import com.hinnka.mycamera.processor.CaptureProcessingQueue
 import com.hinnka.mycamera.processor.RawBurstFrameRole
-import com.hinnka.mycamera.processor.MgcSpatialOutputMode
-import com.hinnka.mycamera.processor.MgcMergeMethod
-import com.hinnka.mycamera.processor.MgcRawMaxMode
 import com.hinnka.mycamera.processor.RawmaxExposurePlanner
 import com.hinnka.mycamera.processor.RawStackFrame
 import com.hinnka.mycamera.raw.ColorSpace
@@ -101,13 +99,16 @@ import com.hinnka.mycamera.raw.RawProfile
 import com.hinnka.mycamera.raw.RawCfaCorrection
 import com.hinnka.mycamera.raw.RawCaptureExposureCompensationMetadata
 import com.hinnka.mycamera.raw.RawDemosaicProcessor
+import com.hinnka.mycamera.raw.RawDemosaicAlgorithm
 import com.hinnka.mycamera.raw.RawDigitalZoomResampling
+import com.hinnka.mycamera.raw.RawProcessingMode
+import com.hinnka.mycamera.raw.DcpManager
+import com.hinnka.mycamera.raw.DcpRole
 import com.hinnka.mycamera.raw.RawProfileToneMapMode
 import com.hinnka.mycamera.raw.LumixPhotoStyle
 import com.hinnka.mycamera.raw.CanonPictureStyle
 import com.hinnka.mycamera.raw.RawRenderingEngine
 import com.hinnka.mycamera.raw.RawDenoiseDefaults
-import com.hinnka.mycamera.raw.SingleImageDenoiseTuning
 import com.hinnka.mycamera.raw.RawSharpeningDefaults
 import com.hinnka.mycamera.raw.RawToneMappingParameters
 import com.hinnka.mycamera.raw.RawNoiseProfileInfo
@@ -256,8 +257,18 @@ private fun resolveEffectiveRawAutoExposure(
 
 private fun rawProcessingMetadataProperties(
     userPrefs: UserPreferences?,
-): Map<String, String> =
-    RawDigitalZoomResampling.captureProperties(userPrefs?.rawDigitalZoomResamplingEnabled == true)
+    includeDemosaicAlgorithm: Boolean = false,
+): Map<String, String> {
+    val base = RawDigitalZoomResampling.captureProperties(userPrefs?.rawDigitalZoomResamplingEnabled == true)
+    return if (includeDemosaicAlgorithm) {
+        RawDemosaicAlgorithm.writeCaptureProperty(
+            base,
+            userPrefs?.rawDemosaicAlgorithm ?: RawDemosaicAlgorithm.DEFAULT,
+        )
+    } else {
+        base
+    }
+}
 
 private fun resolveCaptureSharpening(
     isRawCapture: Boolean,
@@ -277,8 +288,8 @@ internal data class CaptureDenoiseStrengths(
 )
 
 /**
- * A merge bakes its configured strengths before writing the DNG and starts with zero editable
- * denoise. A single RAW starts with the fixed single-image strengths in the USER_ADJUSTMENT pass.
+ * Both single-frame and multi-frame RAW apply their configured denoise strengths at develop time
+ * and remain editable in the gallery without baking denoise into the DNG.
  */
 internal fun resolveCaptureDenoiseStrengths(
     isRawCapture: Boolean,
@@ -287,14 +298,6 @@ internal fun resolveCaptureDenoiseStrengths(
     isUltraHighResolution: Boolean = false,
 ): CaptureDenoiseStrengths {
     if (!isRawCapture) return CaptureDenoiseStrengths(0f, 0f, null, null)
-    if (!isMergedCapture) {
-        return CaptureDenoiseStrengths(
-            editableLuma = SingleImageDenoiseTuning.DEFAULT_LUMA_STRENGTH,
-            editableChroma = SingleImageDenoiseTuning.DEFAULT_CHROMA_STRENGTH,
-            bakedLuma = null,
-            bakedChroma = null,
-        )
-    }
     val configuredLuma = if (isUltraHighResolution) {
         tuning.ultraHighResolutionNoiseReduction
     } else {
@@ -306,10 +309,10 @@ internal fun resolveCaptureDenoiseStrengths(
         tuning.rawMaxChromaNoiseReduction
     }
     return CaptureDenoiseStrengths(
-        editableLuma = 0f,
-        editableChroma = 0f,
-        bakedLuma = RawDenoiseDefaults.normalize(configuredLuma),
-        bakedChroma = RawDenoiseDefaults.normalize(configuredChroma),
+        editableLuma = RawDenoiseDefaults.normalize(configuredLuma),
+        editableChroma = RawDenoiseDefaults.normalize(configuredChroma),
+        bakedLuma = null,
+        bakedChroma = null,
     )
 }
 
@@ -317,13 +320,12 @@ private data class PresetMatchSnapshot(
     val lutId: String?,
     val colorRecipe: ColorRecipeParams,
     val effects: EffectParams,
-    val captureMode: CaptureMode,
-    val aspectRatio: String,
     val isProfessionalMode: Boolean,
-    val ultraHdrGainMapEnabled: Boolean,
     val frameId: String?,
     val rawDcpId: String?,
     val rawDcpIdsByLens: Map<String, String?>,
+    val rawCalibrationDcpId: String?,
+    val rawCalibrationDcpIdsByLens: Map<String, String?>,
     val rawHncsProfileId: String?,
     val rawHncsRenderIntent: HncsRenderIntent,
     val rawHncsFilmCurveMode: HncsFilmCurveMode,
@@ -336,7 +338,7 @@ private data class PresetMatchSnapshot(
     val rawShadowsAdjustment: Float,
     val rawBlackPointCorrection: Float,
     val rawWhitePointCorrection: Float,
-    val rawOppoMasterToneMap: Boolean,
+    val rawFilmToneMap: Boolean,
     val rawLumixPhotoStyle: LumixPhotoStyle,
     val rawCanonPictureStyle: CanonPictureStyle,
     val rawCanonExposureCompensationEv: Float,
@@ -344,12 +346,12 @@ private data class PresetMatchSnapshot(
     val rawHncsColorMatchingEnabled: Boolean,
     val rawCanonUseR5ColorMatrix: Boolean,
     val rawLeicaUseM9ColorMatrix: Boolean,
+    val rawOppoMasterVignetteEnabled: Boolean,
     /** 仅含 AgX / Filmic 曲线参数，见 [RawToneMappingParameters.engineToneCurve]。 */
     val rawEngineToneCurve: RawToneMappingParameters,
     val rawSpectralFilmStock: String?,
     val rawSpectralFilmPrint: String?,
     val rawFotufilmDocument: FotufilmDocument?,
-    val rawDROMode: String,
     val rawBaselineLutId: String?
 ) {
     fun matches(preset: com.hinnka.mycamera.model.CameraPreset): Boolean {
@@ -363,14 +365,12 @@ private data class PresetMatchSnapshot(
             frameId == preset.frameId
         if (!sharedSettingsMatch) return false
 
-        if (captureMode.isPhoto && aspectRatio != preset.aspectRatio) {
-            return false
-        }
         if (!isProfessionalMode) return true
 
-        return ultraHdrGainMapEnabled == preset.ultraHdrGainMapEnabled &&
-            rawDcpId == preset.rawDcpId &&
+        return rawDcpId == preset.rawDcpId &&
             rawDcpIdsByLens == preset.rawDcpIdsByLens &&
+            rawCalibrationDcpId == preset.rawCalibrationDcpId &&
+            rawCalibrationDcpIdsByLens == preset.rawCalibrationDcpIdsByLens &&
             rawHncsFilmCurveMode == HncsFilmCurveMode.fromPersistedValue(
                 preset.rawHncsFilmCurveMode
             ) &&
@@ -390,12 +390,12 @@ private data class PresetMatchSnapshot(
             rawHncsColorMatchingEnabled == preset.rawHncsColorMatchingEnabled &&
             rawCanonUseR5ColorMatrix == preset.rawCanonUseR5ColorMatrix &&
             rawLeicaUseM9ColorMatrix == preset.rawLeicaUseM9ColorMatrix &&
-            rawOppoMasterToneMap == preset.rawOppoMasterToneMap &&
+            rawOppoMasterVignetteEnabled == preset.rawOppoMasterVignetteEnabled &&
+            rawFilmToneMap == preset.rawFilmToneMap &&
             rawEngineToneCurve == preset.rawEngineToneCurve() &&
             rawSpectralFilmStock == preset.rawSpectralFilmStock &&
             rawSpectralFilmPrint == preset.rawSpectralFilmPrint &&
             rawFotufilmDocument == FotufilmDocumentStorage.decode(preset.rawFotufilmDocument, "preset ${preset.id}") &&
-            rawDROMode == preset.rawDROMode &&
             rawBaselineLutId == preset.rawBaselineLutId
     }
 
@@ -412,19 +412,16 @@ private data class PresetMatchSnapshot(
             }
             if (effects != preset.effects) add("effects current=$effects preset=${preset.effects}")
             if (frameId != preset.frameId) add("frameId current=$frameId preset=${preset.frameId}")
-            if (captureMode.isPhoto && aspectRatio != preset.aspectRatio) {
-                add("aspectRatio current=$aspectRatio preset=${preset.aspectRatio}")
-            }
             if (isProfessionalMode) {
-                if (ultraHdrGainMapEnabled != preset.ultraHdrGainMapEnabled) {
-                    add(
-                        "ultraHdrGainMapEnabled current=$ultraHdrGainMapEnabled " +
-                            "preset=${preset.ultraHdrGainMapEnabled}"
-                    )
-                }
                 if (rawDcpId != preset.rawDcpId) add("rawDcpId current=$rawDcpId preset=${preset.rawDcpId}")
                 if (rawDcpIdsByLens != preset.rawDcpIdsByLens) {
                     add("rawDcpIdsByLens current=$rawDcpIdsByLens preset=${preset.rawDcpIdsByLens}")
+                }
+                if (rawCalibrationDcpId != preset.rawCalibrationDcpId) {
+                    add("rawCalibrationDcpId current=$rawCalibrationDcpId preset=${preset.rawCalibrationDcpId}")
+                }
+                if (rawCalibrationDcpIdsByLens != preset.rawCalibrationDcpIdsByLens) {
+                    add("rawCalibrationDcpIdsByLens current=$rawCalibrationDcpIdsByLens preset=${preset.rawCalibrationDcpIdsByLens}")
                 }
                 val presetHncsFilmCurveMode = HncsFilmCurveMode.fromPersistedValue(
                     preset.rawHncsFilmCurveMode
@@ -512,10 +509,16 @@ private data class PresetMatchSnapshot(
                             "preset=${preset.rawLeicaUseM9ColorMatrix}"
                     )
                 }
-                if (rawOppoMasterToneMap != preset.rawOppoMasterToneMap) {
+                if (rawOppoMasterVignetteEnabled != preset.rawOppoMasterVignetteEnabled) {
                     add(
-                        "rawOppoMasterToneMap current=$rawOppoMasterToneMap " +
-                            "preset=${preset.rawOppoMasterToneMap}"
+                        "rawOppoMasterVignetteEnabled current=$rawOppoMasterVignetteEnabled " +
+                            "preset=${preset.rawOppoMasterVignetteEnabled}"
+                    )
+                }
+                if (rawFilmToneMap != preset.rawFilmToneMap) {
+                    add(
+                        "rawFilmToneMap current=$rawFilmToneMap " +
+                            "preset=${preset.rawFilmToneMap}"
                     )
                 }
                 if (rawEngineToneCurve != preset.rawEngineToneCurve()) {
@@ -532,9 +535,6 @@ private data class PresetMatchSnapshot(
                 if (rawFotufilmDocument != presetFotufilmDocument) {
                     add("rawFotufilmDocument current=$rawFotufilmDocument preset=$presetFotufilmDocument")
                 }
-                if (rawDROMode != preset.rawDROMode) {
-                    add("rawDROMode current=$rawDROMode preset=${preset.rawDROMode}")
-                }
                 if (rawBaselineLutId != preset.rawBaselineLutId) {
                     add("rawBaselineLutId current=$rawBaselineLutId preset=${preset.rawBaselineLutId}")
                 }
@@ -548,7 +548,6 @@ private data class ActivePresetMatchState(
     val prefs: UserPreferences,
     val presets: List<com.hinnka.mycamera.model.CameraPreset>,
     val isProfessionalMode: Boolean,
-    val aspectRatio: String,
     val lutId: String,
     val recipe: ColorRecipeParams,
     val effects: EffectParams
@@ -597,6 +596,8 @@ private data class CameraFeatureUpdate(
     val frameId: SettingValue<String?>? = null,
     val rawDcpId: SettingValue<String?>? = null,
     val rawDcpIdsByLens: SettingValue<Map<String, String?>>? = null,
+    val rawCalibrationDcpId: SettingValue<String?>? = null,
+    val rawCalibrationDcpIdsByLens: SettingValue<Map<String, String?>>? = null,
     val rawHncsProfileId: SettingValue<String?>? = null,
     val rawHncsRenderIntent: SettingValue<HncsRenderIntent>? = null,
     val rawHncsFilmCurveMode: SettingValue<HncsFilmCurveMode>? = null,
@@ -610,7 +611,7 @@ private data class CameraFeatureUpdate(
     val rawBlackPointCorrection: SettingValue<Float>? = null,
     val rawWhitePointCorrection: SettingValue<Float>? = null,
     val rawProfileToneMapMode: SettingValue<RawProfileToneMapMode>? = null,
-    val rawOppoMasterToneMap: SettingValue<Boolean>? = null,
+    val rawFilmToneMap: SettingValue<Boolean>? = null,
     val rawLumixPhotoStyle: SettingValue<LumixPhotoStyle>? = null,
     val rawCanonPictureStyle: SettingValue<CanonPictureStyle>? = null,
     val rawCanonExposureCompensationEv: SettingValue<Float>? = null,
@@ -618,6 +619,7 @@ private data class CameraFeatureUpdate(
     val rawHncsColorMatchingEnabled: SettingValue<Boolean>? = null,
     val rawCanonUseR5ColorMatrix: SettingValue<Boolean>? = null,
     val rawLeicaUseM9ColorMatrix: SettingValue<Boolean>? = null,
+    val rawOppoMasterVignetteEnabled: SettingValue<Boolean>? = null,
     /** 仅消费 AgX / Filmic 曲线参数。 */
     val rawEngineToneCurve: SettingValue<RawToneMappingParameters>? = null,
     val rawSpectralFilmStock: SettingValue<String?>? = null,
@@ -735,6 +737,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val _ultraHighResolutionFailureEvent = MutableSharedFlow<Boolean>()
     val ultraHighResolutionFailureEvent: SharedFlow<Boolean> = _ultraHighResolutionFailureEvent.asSharedFlow()
 
+    private val _customSessionModeFallbackEvent = MutableSharedFlow<CustomSessionModeFallback>(extraBufferCapacity = 1)
+    val customSessionModeFallbackEvent: SharedFlow<CustomSessionModeFallback> =
+        _customSessionModeFallbackEvent.asSharedFlow()
+
     // Shutter completion is independent of image delivery and the render/save queue.
     private val _captureCompletedEvent = MutableSharedFlow<MediaMetadata>()
     val captureCompletedEvent = _captureCompletedEvent.asSharedFlow()
@@ -771,15 +777,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         ) { prefs, presets, initialized ->
             if (initialized) prefs to presets else null
         },
-        state.map { it.aspectRatio.name to it.isProfessionalMode }.distinctUntilChanged(),
+        state.map { it.isProfessionalMode }.distinctUntilChanged(),
         currentLutLook
-    ) { inputs, (aspectRatio, isProfessionalMode), look ->
+    ) { inputs, isProfessionalMode, look ->
         inputs?.let { (prefs, presets) ->
             ActivePresetMatchState(
                 prefs = prefs,
                 presets = presets,
                 isProfessionalMode = isProfessionalMode,
-                aspectRatio = aspectRatio,
                 lutId = look.id,
                 recipe = look.recipe,
                 effects = look.recipe.toEffectParams()
@@ -840,11 +845,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             lutId = CameraPreset.normalizeLutId(look.id),
             colorRecipe = look.recipe.withoutIndependentEffects(),
             effects = look.recipe.toEffectParams(),
-            aspectRatio = state.value.aspectRatio.name,
-            ultraHdrGainMapEnabled = userPreferencesRepository.current.ultraHdrGainMapEnabled,
             frameId = currentFrameId,
             rawDcpId = userPreferencesRepository.current.rawDcpId,
             rawDcpIdsByLens = userPreferences.value.rawDcpIdsByLens,
+            rawCalibrationDcpId = userPreferencesRepository.current.rawCalibrationDcpId,
+            rawCalibrationDcpIdsByLens = userPreferences.value.rawCalibrationDcpIdsByLens,
             rawHncsProfileId = userPreferencesRepository.current.rawHncsProfileId,
             rawHncsRenderIntent = userPreferencesRepository.current.rawHncsRenderIntent.assetValue,
             rawHncsFilmCurveMode = userPreferencesRepository.current.rawHncsFilmCurveMode.persistedValue,
@@ -857,7 +862,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawShadowsAdjustment = userPreferences.value.rawShadowsAdjustment,
             rawBlackPointCorrection = userPreferences.value.rawBlackPointCorrection,
             rawWhitePointCorrection = userPreferences.value.rawWhitePointCorrection,
-            rawOppoMasterToneMap = userPreferencesRepository.current.rawToneMappingParameters.useOppoMasterToneMap,
+            rawFilmToneMap = userPreferencesRepository.current.rawToneMappingParameters.useFilmToneMap,
             rawLumixPhotoStyle = userPreferencesRepository.current.rawToneMappingParameters.lumixPhotoStyle.assetName,
             rawCanonPictureStyle = userPreferencesRepository.current.rawToneMappingParameters.canonPictureStyle.persistedValue,
             rawCanonExposureCompensationEv = userPreferencesRepository.current.rawToneMappingParameters.canonExposureCompensationEv,
@@ -865,6 +870,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawHncsColorMatchingEnabled = userPreferencesRepository.current.rawToneMappingParameters.hncsColorMatchingEnabled,
             rawCanonUseR5ColorMatrix = userPreferencesRepository.current.rawToneMappingParameters.canonUseR5ColorMatrix,
             rawLeicaUseM9ColorMatrix = userPreferencesRepository.current.rawToneMappingParameters.leicaUseM9ColorMatrix,
+            rawOppoMasterVignetteEnabled = userPreferencesRepository.current.rawToneMappingParameters.oppoMasterVignetteEnabled,
             rawAgxBlackRelativeExposure = userPreferencesRepository.current.rawToneMappingParameters.agxBlackRelativeExposure,
             rawAgxWhiteRelativeExposure = userPreferencesRepository.current.rawToneMappingParameters.agxWhiteRelativeExposure,
             rawAgxToe = userPreferencesRepository.current.rawToneMappingParameters.agxToe,
@@ -874,7 +880,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawSpectralFilmStock = userPreferencesRepository.current.rawSpectralFilmStock,
             rawSpectralFilmPrint = userPreferencesRepository.current.rawSpectralFilmPrint,
             rawFotufilmDocument = FotufilmDocumentStorage.encode(rawFotufilmDocument.value),
-            rawDROMode = userPreferencesRepository.current.droMode,
             rawBaselineLutId = userPreferencesRepository.current.rawBaselineLutId,
             isBuiltIn = isBuiltIn
         )
@@ -890,7 +895,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         return@withLock
                     }
                     val currentState = state.value
-                    val includePhotoSettings = currentState.captureMode.isPhoto
                     val includeProfessionalSettings = currentState.isProfessionalMode
                     if (preset != null && !preset.isAvailableInMode(includeProfessionalSettings)) return@withLock
                     PLog.d(
@@ -900,7 +904,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     )
                     applyCameraFeatureUpdate(
                         preset.toCameraFeatureUpdate(
-                            includePhotoSettings = includePhotoSettings,
                             includeProfessionalSettings = includeProfessionalSettings
                         )
                     )
@@ -914,30 +917,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun com.hinnka.mycamera.model.CameraPreset?.toCameraFeatureUpdate(
-        includePhotoSettings: Boolean,
         includeProfessionalSettings: Boolean
     ): CameraFeatureUpdate {
-        val ratio = if (includePhotoSettings) {
-            try {
-                AspectRatio.valueOf(this?.aspectRatio ?: AspectRatio.RATIO_4_3.name)
-            } catch (e: Exception) {
-                PLog.e(TAG, "Failed to apply preset aspectRatio: ${this?.aspectRatio}", e)
-                AspectRatio.RATIO_4_3
-            }
-        } else {
-            null
-        }
         val sharedUpdate = CameraFeatureUpdate(
             preset = SettingValue(this),
-            aspectRatio = ratio?.let(::SettingValue),
             frameId = SettingValue(this?.frameId)
         )
         if (!includeProfessionalSettings) return sharedUpdate
 
         return sharedUpdate.copy(
-            ultraHdrGainMapEnabled = SettingValue(this?.ultraHdrGainMapEnabled ?: false),
             rawDcpId = SettingValue(this?.rawDcpId),
             rawDcpIdsByLens = SettingValue(this?.rawDcpIdsByLens ?: emptyMap()),
+            rawCalibrationDcpId = SettingValue(this?.rawCalibrationDcpId),
+            rawCalibrationDcpIdsByLens = SettingValue(this?.rawCalibrationDcpIdsByLens ?: emptyMap()),
             rawHncsProfileId = SettingValue(HncsProfileManager.DEFAULT_PROFILE_ID),
             rawHncsRenderIntent = SettingValue(HncsRenderIntent.Standard),
             rawHncsFilmCurveMode = SettingValue(
@@ -961,7 +953,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawShadowsAdjustment = SettingValue(this?.rawShadowsAdjustment ?: 0f),
             rawBlackPointCorrection = SettingValue(this?.rawBlackPointCorrection ?: 0f),
             rawWhitePointCorrection = SettingValue(this?.rawWhitePointCorrection ?: 0f),
-            rawOppoMasterToneMap = SettingValue(this?.rawOppoMasterToneMap ?: false),
+            rawFilmToneMap = SettingValue(this?.rawFilmToneMap ?: false),
             rawLumixPhotoStyle = SettingValue(LumixPhotoStyle.fromPersistedValue(this?.rawLumixPhotoStyle)),
             rawCanonPictureStyle = SettingValue(CanonPictureStyle.fromPersistedValue(this?.rawCanonPictureStyle)),
             rawCanonExposureCompensationEv = SettingValue(this?.rawCanonExposureCompensationEv
@@ -970,6 +962,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawHncsColorMatchingEnabled = SettingValue(this?.rawHncsColorMatchingEnabled ?: true),
             rawCanonUseR5ColorMatrix = SettingValue(this?.rawCanonUseR5ColorMatrix ?: false),
             rawLeicaUseM9ColorMatrix = SettingValue(this?.rawLeicaUseM9ColorMatrix ?: false),
+            rawOppoMasterVignetteEnabled = SettingValue(this?.rawOppoMasterVignetteEnabled ?: true),
             rawEngineToneCurve = SettingValue(
                 this?.rawEngineToneCurve() ?: RawToneMappingParameters.DEFAULT
             ),
@@ -977,9 +970,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawSpectralFilmPrint = SettingValue(this?.rawSpectralFilmPrint),
             rawFotufilmDocument = SettingValue(
                 FotufilmDocumentStorage.decode(this?.rawFotufilmDocument, "preset ${this?.id}")
-            ),
-            droMode = SettingValue(
-                this?.rawDROMode ?: RawProcessingPreferences.DROMode.OFF.name
             ),
             rawBaselineLutId = SettingValue(this?.rawBaselineLutId)
         )
@@ -1120,10 +1110,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         if (update.rawDcpId != null || update.rawDcpIdsByLens != null) {
+            prewarmRawDcp(update.rawDcpId?.value ?: prefs.rawDcpId)
+        }
+        if (update.rawCalibrationDcpId != null || update.rawCalibrationDcpIdsByLens != null) {
             prewarmRawDcp(
                 UserPreferences.resolveRawDcpIdForLens(
-                    rawDcpId = update.rawDcpId?.value ?: prefs.rawDcpId,
-                    rawDcpIdsByLens = update.rawDcpIdsByLens?.value ?: prefs.rawDcpIdsByLens,
+                    rawDcpId = update.rawCalibrationDcpId?.value ?: prefs.rawCalibrationDcpId,
+                    rawDcpIdsByLens = update.rawCalibrationDcpIdsByLens?.value ?: prefs.rawCalibrationDcpIdsByLens,
                     lensId = currentState.currentCameraId,
                 )
             )
@@ -1131,18 +1124,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         val rawToneMappingUpdate = if (
             update.rawProfileToneMapMode != null ||
-            update.rawOppoMasterToneMap != null || update.rawLumixPhotoStyle != null ||
+            update.rawFilmToneMap != null ||
+            update.rawLumixPhotoStyle != null ||
             update.rawCanonPictureStyle != null || update.rawCanonExposureCompensationEv != null ||
             update.rawLumixColorMatchingEnabled != null || update.rawHncsColorMatchingEnabled != null ||
             update.rawCanonUseR5ColorMatrix != null ||
-            update.rawLeicaUseM9ColorMatrix != null || update.rawEngineToneCurve != null
+            update.rawLeicaUseM9ColorMatrix != null || update.rawOppoMasterVignetteEnabled != null ||
+            update.rawEngineToneCurve != null
         ) {
             var toneMappingParameters = prefs.rawToneMappingParameters
             update.rawProfileToneMapMode?.let {
                 toneMappingParameters = toneMappingParameters.withProfileToneMapMode(it.value)
             }
-            update.rawOppoMasterToneMap?.let {
-                toneMappingParameters = toneMappingParameters.withOppoMasterToneMap(it.value)
+            update.rawFilmToneMap?.let {
+                toneMappingParameters = toneMappingParameters.withFilmToneMap(it.value)
             }
             update.rawLumixPhotoStyle?.let {
                 toneMappingParameters = toneMappingParameters.copy(lumixPhotoStyle = it.value)
@@ -1164,6 +1159,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
             update.rawLeicaUseM9ColorMatrix?.let {
                 toneMappingParameters = toneMappingParameters.copy(leicaUseM9ColorMatrix = it.value)
+            }
+            update.rawOppoMasterVignetteEnabled?.let {
+                toneMappingParameters = toneMappingParameters.copy(oppoMasterVignetteEnabled = it.value)
             }
             update.rawEngineToneCurve?.let {
                 toneMappingParameters = toneMappingParameters.withEngineToneCurveFrom(it.value)
@@ -1198,6 +1196,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             update.frameId?.let { frameId = it.value }
             update.rawDcpId?.let { rawDcpId = it.value }
             update.rawDcpIdsByLens?.let { rawDcpIdsByLens = it.value }
+            update.rawCalibrationDcpId?.let { rawCalibrationDcpId = it.value }
+            update.rawCalibrationDcpIdsByLens?.let { rawCalibrationDcpIdsByLens = it.value }
             update.rawHncsFilmCurveMode?.let { rawHncsFilmCurveMode = it.value }
             if (update.rawRenderingEngine != null || desiredRawRenderingEngine != prefs.rawRenderingEngine) {
                 rawRenderingEngine = desiredRawRenderingEngine
@@ -1253,7 +1253,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun resolveCaptureRawRenderingEngine(userPrefs: UserPreferences?): RawRenderingEngine {
-        return userPrefs?.rawRenderingEngine ?: RawRenderingEngine.AdobeCurve
+        return userPrefs?.rawRenderingEngine ?: RawRenderingEngine.Standard
     }
 
     private fun resolveCaptureRawToneMappingParameters(
@@ -1309,7 +1309,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             colorRecipe = snapshot.colorRecipe.withoutIndependentEffects(),
             effects = snapshot.effects,
             frameId = snapshot.frameId,
-            aspectRatio = if (snapshot.captureMode.isPhoto) snapshot.aspectRatio else preset.aspectRatio
         )
     }
 
@@ -1405,13 +1404,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             lutId = CameraPreset.normalizeLutId(lutId),
             colorRecipe = recipe,
             effects = effects,
-            captureMode = prefs.captureMode,
-            aspectRatio = aspectRatio,
             isProfessionalMode = isProfessionalMode,
-            ultraHdrGainMapEnabled = prefs.ultraHdrGainMapEnabled,
             frameId = prefs.frameId,
             rawDcpId = prefs.rawDcpId,
             rawDcpIdsByLens = prefs.rawDcpIdsByLens,
+            rawCalibrationDcpId = prefs.rawCalibrationDcpId,
+            rawCalibrationDcpIdsByLens = prefs.rawCalibrationDcpIdsByLens,
             rawHncsProfileId = prefs.rawHncsProfileId,
             rawHncsRenderIntent = prefs.rawHncsRenderIntent,
             rawHncsFilmCurveMode = prefs.rawHncsFilmCurveMode,
@@ -1424,7 +1422,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawShadowsAdjustment = prefs.rawShadowsAdjustment,
             rawBlackPointCorrection = prefs.rawBlackPointCorrection,
             rawWhitePointCorrection = prefs.rawWhitePointCorrection,
-            rawOppoMasterToneMap = prefs.rawToneMappingParameters.useOppoMasterToneMap,
+            rawFilmToneMap = prefs.rawToneMappingParameters.useFilmToneMap,
             rawLumixPhotoStyle = prefs.rawToneMappingParameters.lumixPhotoStyle,
             rawCanonPictureStyle = prefs.rawToneMappingParameters.canonPictureStyle,
             rawCanonExposureCompensationEv = prefs.rawToneMappingParameters.canonExposureCompensationEv,
@@ -1432,11 +1430,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawHncsColorMatchingEnabled = prefs.rawToneMappingParameters.hncsColorMatchingEnabled,
             rawCanonUseR5ColorMatrix = prefs.rawToneMappingParameters.canonUseR5ColorMatrix,
             rawLeicaUseM9ColorMatrix = prefs.rawToneMappingParameters.leicaUseM9ColorMatrix,
+            rawOppoMasterVignetteEnabled = prefs.rawToneMappingParameters.oppoMasterVignetteEnabled,
             rawEngineToneCurve = prefs.rawToneMappingParameters.engineToneCurve(),
             rawSpectralFilmStock = prefs.rawSpectralFilmStock,
             rawSpectralFilmPrint = prefs.rawSpectralFilmPrint,
             rawFotufilmDocument = FotufilmDocumentStorage.decode(prefs.rawFotufilmDocument, "preferences"),
-            rawDROMode = prefs.droMode,
             rawBaselineLutId = prefs.rawBaselineLutId
         )
     }
@@ -1721,6 +1719,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             userPreferencesRepository.flow { it.saveLocation }.collect { applyLocationTracking(it) }
         }
+        cameraController.onCustomSessionModeFallback = { fallback ->
+            _customSessionModeFallbackEvent.tryEmit(fallback)
+        }
         cameraController.onEnhancedStabilizationUnavailable = { fallback ->
             viewModelScope.launch(Dispatchers.Main.immediate) {
                 showEnhancedStabilizationUnavailableDialog = true
@@ -1955,6 +1956,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         syncPreference({ it.applyUltraHDR }, cameraController::setApplyUltraHDR)
         syncPreference({ it.rawCaptureFormat }, cameraController::setRawCaptureFormat)
+        syncPreference({ it.photoPreviewResolutions }, cameraController::setPhotoPreviewResolutions)
+        syncPreference({ it.photoCaptureResolutions }, cameraController::setPhotoCaptureResolutions)
         syncPreference({ it.rawPreviewStream }, cameraController::setRawPreviewStream)
         syncPreference({ it.rawLensShadingCorrectionEnabled }, cameraController::setRawPreviewLensShadingCorrectionEnabled)
         syncPreference({ it.useP010 }, cameraController::setUseP010)
@@ -1987,6 +1990,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 if (currentCameraState.customVendorKeySettings != it.customVendorKeySettings) {
                     cameraController.setCustomVendorKeySettings(it.customVendorKeySettings)
+                }
+                if (currentCameraState.customSessionModeSettings != it.customSessionModeSettings) {
+                    cameraController.setCustomSessionModeSettings(it.customSessionModeSettings)
                 }
                 // 同步 RAW 设置到相机控制器
                 if (currentCameraState.rawCfaCorrectionModes != it.rawCfaCorrectionModes) {
@@ -2026,10 +2032,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         it.jpgMultiFrameDenoiseFrameCount
                     )
                 }
-                if (currentCameraState.hdrPlusMergeMode != it.hdrPlusMergeMode) {
-                    cameraController.setHdrPlusMergeMode(it.hdrPlusMergeMode)
-                }
                 cameraController.setRawTuningFrameCounts(it.rawTuningConfiguration)
+                if (currentCameraState.rawProcessingMode != it.rawProcessingMode) {
+                    cameraController.setRawProcessingMode(it.rawProcessingMode)
+                }
                 if (currentCameraState.useJpgMaxHdrComposition != it.useJpgMaxHdrComposition) {
                     cameraController.setUseJpgMaxHdrComposition(it.useJpgMaxHdrComposition)
                 }
@@ -2040,12 +2046,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     cameraController.setHdrPlusBracketExposureEnabled(
                         it.hdrPlusBracketExposureEnabled
                     )
-                }
-                if (currentCameraState.hdrPlusLongFrameExposureEv != it.hdrPlusLongFrameExposureEv) {
-                    cameraController.setHdrPlusLongFrameExposureEv(it.hdrPlusLongFrameExposureEv)
-                }
-                if (currentCameraState.hdrPlusShortFrameExposureEv != it.hdrPlusShortFrameExposureEv) {
-                    cameraController.setHdrPlusShortFrameExposureEv(it.hdrPlusShortFrameExposureEv)
                 }
                 if (multipleExposureEnabled && (it.useRaw || it.useJpgMax || it.useRawMax)) {
                     viewModelScope.launch {
@@ -2185,11 +2185,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 userPreferencesRepository.userPreferences,
                 contentRepository.availableDcps,
                 state.map { camera ->
-                    val isLinearRawCapture = camera.isRawMaxEnabled &&
-                        camera.hdrPlusMergeMode.outputMode == MgcSpatialOutputMode.RGB
                     Triple(
                         camera.currentCameraId to camera.getCurrentCameraInfo()?.sensorSizeGroup,
-                        isLinearRawCapture,
+                        camera.isRawMaxEnabled,
                         camera.isRawCaptureEnabled,
                     )
                 }.distinctUntilChanged(),
@@ -2198,13 +2196,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 val settings = if (resolvePreviewBaselineTarget(prefs, rawCaptureEnabled) == null) null else {
                     val film = resolveRawSpectralFilmSettings(prefs)
                     val engine = resolveCaptureRawRenderingEngine(prefs)
-                    val dcpId = prefs.rawDcpIdForLens(lensId)
+                    val tone = resolveCaptureRawToneMappingParameters(prefs, lensId, sensorSizeGroup)
+                    val effectiveProfileId = DcpManager.resolveEffectiveProfileId(
+                        selectedProfileId = prefs.rawDcpId,
+                        toneMappingParameters = tone,
+                    )
+                    val effectiveCalibrationId = prefs.rawCalibrationDcpIdForLens(lensId)
                     RawEnginePreviewSettings(
                         engine = engine,
-                        dcp = dcps.firstOrNull { it.id == dcpId }
-                            ?.takeIf { engine == RawRenderingEngine.AdobeCurve },
+                        dcp = dcps.firstOrNull { it.id == effectiveProfileId }
+                            ?.takeIf { engine == RawRenderingEngine.Standard },
+                        calibrationDcp = dcps.firstOrNull { it.id == effectiveCalibrationId }
+                            ?.takeIf { engine == RawRenderingEngine.Standard },
                         exposureEv = prefs.rawExposureCompensation,
-                        tone = resolveCaptureRawToneMappingParameters(prefs, lensId, sensorSizeGroup),
+                        tone = tone,
                         hncsFilmCurve = prefs.rawHncsFilmCurveMode,
                         filmStock = requireNotNull(film.stock), filmPrint = requireNotNull(film.print), filmTuning = film.tuning,
                         fotufilmDocument = resolveRawFotufilmDocument(prefs)
@@ -2239,6 +2244,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val prefs = userPreferencesRepository.userPreferences.firstOrNull()
             if (prefs != null) {
                 cameraController.setRawCaptureFormat(prefs.rawCaptureFormat)
+                cameraController.setPhotoPreviewResolutions(prefs.photoPreviewResolutions)
+                cameraController.setPhotoCaptureResolutions(prefs.photoCaptureResolutions)
                 cameraController.setRawPreviewStream(prefs.rawPreviewStream)
                 cameraController.setRawPreviewLensShadingCorrectionEnabled(prefs.rawLensShadingCorrectionEnabled)
                 cameraController.setCaptureSettingsRetention(
@@ -2302,14 +2309,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraController.setJpgMultiFrameDenoiseFrameCount(
                     prefs.jpgMultiFrameDenoiseFrameCount
                 )
-                cameraController.setHdrPlusMergeMode(prefs.hdrPlusMergeMode)
                 cameraController.setRawTuningFrameCounts(prefs.rawTuningConfiguration)
                 cameraController.setUseJpgMaxHdrComposition(prefs.useJpgMaxHdrComposition)
                 cameraController.setHdrPlusBracketExposureEnabled(
                     prefs.hdrPlusBracketExposureEnabled
                 )
-                cameraController.setHdrPlusLongFrameExposureEv(prefs.hdrPlusLongFrameExposureEv)
-                cameraController.setHdrPlusShortFrameExposureEv(prefs.hdrPlusShortFrameExposureEv)
+                cameraController.setRawProcessingMode(prefs.rawProcessingMode)
                 cameraController.setUseLivePhoto(shouldEnableLivePhoto(prefs))
             } else {
                 // 如果没有任何偏好设置，使用配置文件中的默认 LUT（第一个）
@@ -2375,6 +2380,26 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     } else {
                         null
                     },
+                )
+            )
+        }
+    }
+
+    fun setRawCalibrationDcpId(dcpId: String?) {
+        viewModelScope.launch {
+            applyCameraFeatureUpdate(
+                CameraFeatureUpdate(
+                    rawCalibrationDcpId = SettingValue(dcpId),
+                )
+            )
+        }
+    }
+
+    fun setRawCalibrationDcpIdsByLens(rawCalibrationDcpIdsByLens: Map<String, String?>) {
+        viewModelScope.launch {
+            applyCameraFeatureUpdate(
+                CameraFeatureUpdate(
+                    rawCalibrationDcpIdsByLens = SettingValue(rawCalibrationDcpIdsByLens),
                 )
             )
         }
@@ -2493,9 +2518,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             userPreferencesRepository.update { rawCfaCorrectionModes = rawCfaCorrectionModes + (cameraId to mode) }
         }
     }
-    fun importRawDcp(uri: Uri, onComplete: (Boolean) -> Unit) {
+    fun importRawDcp(uri: Uri, targetRole: DcpRole = DcpRole.PROFILE, onComplete: (Boolean) -> Unit) {
         viewModelScope.launch {
-            val success = contentRepository.getCustomImportManager().importDcp(uri) != null
+            val success = contentRepository.getCustomImportManager().importDcp(uri, targetRole = targetRole) != null
             if (success) {
                 contentRepository.refreshCustomContent()
             }
@@ -2503,11 +2528,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun importRawDcps(uris: List<Uri>, onComplete: (importedDcps: List<DcpInfo>, failedCount: Int) -> Unit) {
+    fun importRawDcps(
+        uris: List<Uri>,
+        targetRole: DcpRole = DcpRole.PROFILE,
+        onComplete: (importedDcps: List<DcpInfo>, failedCount: Int) -> Unit,
+    ) {
         viewModelScope.launch {
             val importedIds = withContext(Dispatchers.IO) {
                 uris.mapNotNull { uri ->
-                    contentRepository.getCustomImportManager().importDcp(uri)
+                    contentRepository.getCustomImportManager().importDcp(uri, targetRole = targetRole)
                 }
             }
             val importedDcps = if (importedIds.isNotEmpty()) {
@@ -2530,6 +2559,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 userPreferencesRepository.update {
                     if (rawDcpId == dcpId) rawDcpId = null
                     rawDcpIdsByLens = rawDcpIdsByLens.filterValues { it != dcpId }
+                    if (rawCalibrationDcpId == dcpId) rawCalibrationDcpId = null
+                    rawCalibrationDcpIdsByLens = rawCalibrationDcpIdsByLens.filterValues { it != dcpId }
                 }
                 contentRepository.refreshCustomContent()
             }
@@ -2788,7 +2819,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val dcpPrewarmJob = if (rawCaptureEnabled) {
                 async {
                     runCatching {
-                        prewarmRawDcp(prefs.rawDcpIdForLens(currentState.currentCameraId))
+                        prewarmRawDcp(prefs.rawDcpId)
+                        prewarmRawDcp(prefs.rawCalibrationDcpIdForLens(currentState.currentCameraId))
                     }.onFailure { error ->
                         if (error is CancellationException) throw error
                         PLog.w(TAG, "RAW DCP prewarm failed", error)
@@ -3033,7 +3065,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             noiseReduction = noiseReductionValue,
             chromaNoiseReduction = chromaNoiseReductionValue,
             captureNoiseReductionLevel = settings.state.photoNoiseReductionLevel,
-            rawDcpId = userPrefs?.rawDcpIdForLens(currentCameraId),
+            rawDcpId = userPrefs?.rawDcpId,
+            rawCalibrationDcpId = userPrefs?.rawCalibrationDcpIdForLens(currentCameraId),
             rawHncsProfileId = userPrefs?.rawHncsProfileId,
             rawHncsRenderIntent = userPrefs?.rawHncsRenderIntent
                 ?: HncsRenderIntent.Standard,
@@ -3057,7 +3090,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawBlackBorderCrop = settings.blackBorderCrop,
             rawRenderingEngine = resolveCaptureRawRenderingEngine(userPrefs),
             rawToneMappingParameters = rawToneMappingParameters,
-            rawOutputUpscaleMode = settings.rawTuningSettings.rawOutputUpscaleMode,
+            rawOutputUpscaleMode = RawOutputUpscaleMode.LANCZOS3,
             spectralFilmStock = spectralFilmSettings.stock,
             spectralFilmPrint = spectralFilmSettings.print,
             spectralFilmParameters = spectralFilmSettings.tuning.encodeParameters(),
@@ -3513,7 +3546,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     captureResult = it.captureResult,
                 )
             }.sortedBy { it.frame.sensorTimestampNs }
-            val rawMaxMode = if (captureInfo.isUltraHighResolutionRaw) MgcRawMaxMode.SABRE else photo.state.hdrPlusMergeMode
             val rawMaxHdrFusionEnabled = photo.state.isHdrPlusBracketExposureEnabled
             val exposurePlan = RawmaxExposurePlanner.plan(
                 exposureProducts = chronologicalFrames.map { it.frame.exposureProduct },
@@ -3584,7 +3616,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 },
                 captureResult = referenceMetadataFrame?.captureResult ?: captureResult,
                 rawMaxHdrFusionEnabled = rawMaxHdrFusionEnabled,
-                rawMaxMode = rawMaxMode,
                 settings = settings,
             )
         } else {
@@ -3870,6 +3901,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val customSettings = userPreferencesRepository.current.customVendorKeySettings
         if (cameraController.state.value.customVendorKeySettings != customSettings) {
             cameraController.setCustomVendorKeySettings(customSettings)
+        }
+        val customSessionModes = userPreferencesRepository.current.customSessionModeSettings
+        if (cameraController.state.value.customSessionModeSettings != customSessionModes) {
+            cameraController.setCustomSessionModeSettings(customSessionModes)
+        }
+        val previewResolutions = userPreferencesRepository.current.photoPreviewResolutions
+        if (cameraController.state.value.photoPreviewResolutions != previewResolutions) {
+            cameraController.setPhotoPreviewResolutions(previewResolutions)
+        }
+        val captureResolutions = userPreferencesRepository.current.photoCaptureResolutions
+        if (cameraController.state.value.photoCaptureResolutions != captureResolutions) {
+            cameraController.setPhotoCaptureResolutions(captureResolutions)
         }
     }
 
@@ -4876,13 +4919,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun setHdrPlusMergeMode(mode: MgcRawMaxMode) {
-        cameraController.setHdrPlusMergeMode(mode)
-        viewModelScope.launch {
-            userPreferencesRepository.update { hdrPlusMergeMode = mode }
-        }
-    }
-
     fun setHdrPlusFrameCount(count: Int) {
         val normalizedCount = MultiFrameConfig.normalizeHdrPlusFrameCount(
             count,
@@ -4900,16 +4936,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun setHdrPlusLongFrameExposureEv(value: Float) {
-        val normalized = MultiFrameConfig.normalizeLongFrameExposureEv(value)
-        cameraController.setHdrPlusLongFrameExposureEv(normalized)
-        viewModelScope.launch { userPreferencesRepository.update { hdrPlusLongFrameExposureEv = normalized } }
+    fun setRawProcessingMode(mode: RawProcessingMode) {
+        cameraController.setRawProcessingMode(mode)
+        viewModelScope.launch {
+            userPreferencesRepository.update { rawProcessingMode = mode }
+        }
     }
 
-    fun setHdrPlusShortFrameExposureEv(value: Float) {
-        val normalized = MultiFrameConfig.normalizeShortFrameExposureEv(value)
-        cameraController.setHdrPlusShortFrameExposureEv(normalized)
-        viewModelScope.launch { userPreferencesRepository.update { hdrPlusShortFrameExposureEv = normalized } }
+    fun setRawDemosaicAlgorithm(algorithm: RawDemosaicAlgorithm) {
+        viewModelScope.launch {
+            userPreferencesRepository.update { rawDemosaicAlgorithm = algorithm }
+        }
     }
 
     fun setRawMaxOutputScale(scale: Float) {
@@ -5417,6 +5454,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun upsertCustomSessionMode(
+        rule: CustomSessionModeRule,
+        replacing: CustomSessionModeRule? = null,
+    ) {
+        viewModelScope.launch {
+            userPreferencesRepository.update {
+                customSessionModeSettings = customSessionModeSettings.upsert(rule, replacing)
+            }
+        }
+    }
+
+    fun removeCustomSessionMode(target: CustomSessionModeTarget, lensId: String?) {
+        viewModelScope.launch {
+            userPreferencesRepository.update {
+                customSessionModeSettings = customSessionModeSettings.remove(target, lensId)
+            }
+        }
+    }
+
     /**
      * 设置摄像头方向偏移
      * @param cameraId 摄像头 ID
@@ -5427,6 +5483,34 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             userPreferencesRepository.update {
                 cameraOrientationOffsets = cameraOrientationOffsets + (cameraId to offset)
+            }
+        }
+    }
+
+    fun getPhotoResolutionOptions(camera: CameraInfo): Camera2Controller.PhotoResolutionOptions {
+        return cameraController.getPhotoResolutionOptions(camera)
+    }
+
+    fun setPhotoPreviewResolution(cameraId: String, size: Size?) {
+        viewModelScope.launch {
+            userPreferencesRepository.update {
+                photoPreviewResolutions = if (size == null) {
+                    photoPreviewResolutions - cameraId
+                } else {
+                    photoPreviewResolutions + (cameraId to size)
+                }
+            }
+        }
+    }
+
+    fun setPhotoCaptureResolution(cameraId: String, size: Size?) {
+        viewModelScope.launch {
+            userPreferencesRepository.update {
+                photoCaptureResolutions = if (size == null) {
+                    photoCaptureResolutions - cameraId
+                } else {
+                    photoCaptureResolutions + (cameraId to size)
+                }
             }
         }
     }
@@ -5686,7 +5770,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 rawDenoiseValue = denoiseStrengths.bakedLuma,
                 rawChromaDenoiseValue = denoiseStrengths.bakedChroma,
                 captureNoiseReductionLevel = settings.state.photoNoiseReductionLevel,
-                rawDcpId = userPrefs?.rawDcpIdForLens(currentCameraId),
+                rawDcpId = userPrefs?.rawDcpId,
+            rawCalibrationDcpId = userPrefs?.rawCalibrationDcpIdForLens(currentCameraId),
                 rawHncsProfileId = userPrefs?.rawHncsProfileId,
                 rawHncsRenderIntent = userPrefs?.rawHncsRenderIntent
                     ?: HncsRenderIntent.Standard,
@@ -5695,7 +5780,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 rawExposureCompensation = userPrefs?.rawExposureCompensation ?: 0f,
                 rawAutoExposure = effectiveRawAutoExposure,
                 customProperties = RawCaptureExposureCompensationMetadata.write(
-                    rawProcessingMetadataProperties(userPrefs),
+                    rawProcessingMetadataProperties(userPrefs, includeDemosaicAlgorithm = isRawCapture),
                     captureExposureCompensationEv,
                 ),
                 rawHighlightsAdjustment = userPrefs?.rawHighlightsAdjustment ?: 0f,
@@ -5713,7 +5798,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 rawBlackBorderCrop = settings.blackBorderCrop,
                 rawRenderingEngine = resolveCaptureRawRenderingEngine(userPrefs),
                 rawToneMappingParameters = rawToneMappingParameters,
-                rawOutputUpscaleMode = settings.rawTuningSettings.rawOutputUpscaleMode,
+                rawOutputUpscaleMode = RawOutputUpscaleMode.LANCZOS3,
                 spectralFilmStock = spectralFilmSettings.stock,
                 spectralFilmPrint = spectralFilmSettings.print,
                 spectralFilmParameters = spectralFilmSettings.tuning.encodeParameters(),
@@ -5787,7 +5872,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     imagingTuningJson = if (isRawCapture) settings.rawTuningImaging.json else null,
                 )
             }
-            if (isRawCapture && GalleryManager.getPhotoFile(context, photoId).length() == 0L) return
+            if (isRawCapture && !GalleryManager.hasPublishedOrPendingInternalPhoto(context, photoId)) return
             PLog.d(TAG, "Image saved: $photoId, LUT: $lutIdToSave, Frame: $frameIdToSave")
             markCapturedThumbnailSaved(settings, photoId)
             _imageSavedEvent.emit(photoId)
@@ -5839,7 +5924,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 noiseReduction = noiseReductionValue,
                 chromaNoiseReduction = chromaNoiseReductionValue,
                 captureNoiseReductionLevel = captureState.nrLevel,
-                rawDcpId = userPrefs?.rawDcpIdForLens(currentCameraId),
+                rawDcpId = userPrefs?.rawDcpId,
+            rawCalibrationDcpId = userPrefs?.rawCalibrationDcpIdForLens(currentCameraId),
                 rawHncsProfileId = userPrefs?.rawHncsProfileId,
                 rawHncsRenderIntent = userPrefs?.rawHncsRenderIntent
                     ?: HncsRenderIntent.Standard,
@@ -5992,7 +6078,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         characteristics: CameraCharacteristics?,
         captureResult: CaptureResult?,
         rawMaxHdrFusionEnabled: Boolean,
-        rawMaxMode: MgcRawMaxMode,
         settings: CaptureSettingsSnapshot,
     ) {
         try {
@@ -6045,20 +6130,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             // 应用方向偏移
             val rotation = (baseRotation + orientationOffset) % 360
 
-            val rawSpatialOutputMode = if (isRawStack) {
-                rawMaxMode.outputMode
-            } else {
-                MgcSpatialOutputMode.BAYER
-            }
-            val rawMaxMergeMethod = if (isRawStack) {
-                rawMaxMode.mergeMethod
-            } else {
-                MgcMergeMethod.SPATIAL_BAYER
-            }
             val rawUpscaleMode = settings.rawTuningSettings.rawOutputUpscaleMode
             val superResScale = when {
                 captureInfo.isUltraHighResolutionRaw -> 1f
-                isRawStack && settings.preferences.useRawMax && rawSpatialOutputMode == MgcSpatialOutputMode.RGB ->
+                isRawStack && settings.preferences.useRawMax ->
                     settings.rawTuningSettings.rawMaxOutputScale
                 isRawStack -> 1f
                 else -> MultiFrameConfig.normalizeOutputScale(
@@ -6070,7 +6145,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             if (isRawStack) {
                 PLog.i(
                     TAG,
-                    "RAWmax mergeMode=${rawMaxMode.name} output layout=${rawSpatialOutputMode.name} " +
+                    "RAWmax Sabre " +
                         "upscaleMode=${rawUpscaleMode.name} outputScale=$superResScale " +
                         "superResolution=$useSuperRes",
                 )
@@ -6112,7 +6187,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 rawDenoiseValue = denoiseStrengths.bakedLuma,
                 rawChromaDenoiseValue = denoiseStrengths.bakedChroma,
                 captureNoiseReductionLevel = settings.state.photoNoiseReductionLevel,
-                rawDcpId = userPrefs?.rawDcpIdForLens(currentCameraId),
+                rawDcpId = userPrefs?.rawDcpId,
+            rawCalibrationDcpId = userPrefs?.rawCalibrationDcpIdForLens(currentCameraId),
                 rawHncsProfileId = userPrefs?.rawHncsProfileId,
                 rawHncsRenderIntent = userPrefs?.rawHncsRenderIntent
                     ?: HncsRenderIntent.Standard,
@@ -6216,14 +6292,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     capturePreviewThumbnail = settings.originalThumbnail,
                     rawStackFrames = frames,
                     rawMaxHdrFusionEnabled = rawMaxHdrFusionEnabled,
-                    rawMaxSpatialOutputMode = rawSpatialOutputMode,
-                    rawMaxMergeMethod = rawMaxMergeMethod,
                     rawNoiseProfileId = settings.rawTuningSettings.rawNoiseProfileId,
                     imagingTuning = settings.rawTuningImaging.profile,
                     imagingTuningJson = settings.rawTuningImaging.json,
                 )
             }
-            if (isRawStack && GalleryManager.getPhotoFile(context, photoId).length() == 0L) {
+            if (isRawStack && !GalleryManager.hasPublishedOrPendingInternalPhoto(context, photoId)) {
                 if (captureInfo.isUltraHighResolutionRaw) {
                     PLog.e(TAG, "Ultra-high-resolution RAW burst did not publish a JPEG: $photoId")
                     GalleryManager.deletePhotoOnly(context, photoId)
@@ -6448,7 +6522,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawDenoiseValue = denoiseStrengths.bakedLuma,
             rawChromaDenoiseValue = denoiseStrengths.bakedChroma,
             captureNoiseReductionLevel = settings.state.photoNoiseReductionLevel,
-            rawDcpId = userPrefs?.rawDcpIdForLens(currentCameraId),
+            rawDcpId = userPrefs?.rawDcpId,
+            rawCalibrationDcpId = userPrefs?.rawCalibrationDcpIdForLens(currentCameraId),
             rawHncsProfileId = userPrefs?.rawHncsProfileId,
             rawHncsRenderIntent = userPrefs?.rawHncsRenderIntent
                 ?: HncsRenderIntent.Standard,
@@ -6456,7 +6531,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 ?: HncsFilmCurveMode.Standard,
             rawExposureCompensation = userPrefs?.rawExposureCompensation ?: 0f,
             rawAutoExposure = effectiveRawAutoExposure,
-            customProperties = rawProcessingMetadataProperties(userPrefs),
+            customProperties = rawProcessingMetadataProperties(userPrefs, includeDemosaicAlgorithm = isRawCapture),
             rawHighlightsAdjustment = userPrefs?.rawHighlightsAdjustment ?: 0f,
             rawShadowsAdjustment = userPrefs?.rawShadowsAdjustment ?: 0f,
             rawBlackPointCorrection = userPrefs?.rawBlackPointCorrection ?: 0f,
@@ -6472,7 +6547,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawBlackBorderCrop = settings.blackBorderCrop,
             rawRenderingEngine = resolveCaptureRawRenderingEngine(userPrefs),
             rawToneMappingParameters = rawToneMappingParameters,
-            rawOutputUpscaleMode = settings.rawTuningSettings.rawOutputUpscaleMode,
+            rawOutputUpscaleMode = RawOutputUpscaleMode.LANCZOS3,
             spectralFilmStock = spectralFilmSettings.stock,
             spectralFilmPrint = spectralFilmSettings.print,
             spectralFilmParameters = spectralFilmSettings.tuning.encodeParameters(),
@@ -6627,6 +6702,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         cameraController.onEnhancedStabilizationUnavailable = null
+        cameraController.onCustomSessionModeFallback = null
         cameraController.onRawPreviewFallback = null
         cameraReopenJob?.cancel()
         cameraErrorRecoveryJob?.cancel()

@@ -104,11 +104,15 @@ import com.hinnka.mycamera.ui.theme.PremiumAmber
 import com.hinnka.mycamera.ui.theme.PremiumGold
 import com.hinnka.mycamera.ui.theme.AccentColor
 import com.hinnka.mycamera.ui.theme.OnAccentColor
+import com.hinnka.mycamera.data.LumaDenoiseScope
+import com.hinnka.mycamera.data.RawLumaDenoiseCurve
 import com.hinnka.mycamera.processor.DenoiseStrength
-import com.hinnka.mycamera.processor.MgcRawMaxMode
+import com.hinnka.mycamera.raw.DcpRole
 import com.hinnka.mycamera.raw.RawAdaptiveExposureMode
 import com.hinnka.mycamera.raw.RawColorCalibrationMode
+import com.hinnka.mycamera.raw.RawDemosaicAlgorithm
 import com.hinnka.mycamera.raw.RawOutputUpscaleMode
+import com.hinnka.mycamera.raw.RawProcessingMode
 import com.hinnka.mycamera.raw.RawSceneExposureMath
 import androidx.core.net.toUri
 import androidx.core.os.LocaleListCompat
@@ -129,6 +133,9 @@ import com.hinnka.mycamera.camera.AspectRatio
 import com.hinnka.mycamera.camera.GridStyle
 import com.hinnka.mycamera.camera.CameraInfo
 import com.hinnka.mycamera.camera.CustomFocalLengthValue
+import com.hinnka.mycamera.camera.CustomSessionModeRule
+import com.hinnka.mycamera.camera.CustomSessionModeSettings
+import com.hinnka.mycamera.camera.CustomSessionModeTarget
 import com.hinnka.mycamera.camera.CustomVendorKey
 import com.hinnka.mycamera.camera.CustomVendorKeySettings
 import com.hinnka.mycamera.camera.CustomVendorKeyTarget
@@ -176,6 +183,7 @@ import com.hinnka.mycamera.ui.camera.LutEditorTarget
 import com.hinnka.mycamera.ui.camera.autoRotate
 import com.hinnka.mycamera.ui.camera.labelRes
 import com.hinnka.mycamera.ui.components.LogViewerDialog
+import com.hinnka.mycamera.ui.components.LumaDenoiseCurveDetailEditor
 import com.hinnka.mycamera.ui.components.PaymentDialog
 import com.hinnka.mycamera.ui.components.DepthModelDownloadDialog
 import com.hinnka.mycamera.ui.components.RawBaselineColorCorrectionSelector
@@ -367,6 +375,7 @@ fun SettingsScreen(
     var videoEdgeLevel by rememberPreference(UserPreferences::videoEdgeLevel)
     val vendorCaptureSettingsByLens by preferenceValue { it.vendorCaptureSettingsByLens }
     val customVendorKeySettings by preferenceValue { it.customVendorKeySettings }
+    val customSessionModeSettings by preferenceValue { it.customSessionModeSettings }
     val useRaw by preferenceValue { it.useRaw }
     var exportDngWithRawExport by rememberPreference(UserPreferences::exportDngWithRawExport)
     var defaultFocalLength by rememberPreference(UserPreferences::defaultFocalLength)
@@ -379,10 +388,7 @@ fun SettingsScreen(
     val logicalCameraBindingWhitelist by preferenceValue { it.logicalCameraBindingWhitelist }
     val jpgMultiFrameDenoiseFrameCount by preferenceValue { it.jpgMultiFrameDenoiseFrameCount }
     val jpgMultiFrameDenoiseOutputScale by viewModel.jpgMultiFrameDenoiseOutputScale.collectAsState()
-    val hdrPlusMergeMode by preferenceValue { it.hdrPlusMergeMode }
     val hdrPlusBracketExposureEnabled by preferenceValue { it.hdrPlusBracketExposureEnabled }
-    val hdrPlusLongFrameExposureEv by preferenceValue { it.hdrPlusLongFrameExposureEv }
-    val hdrPlusShortFrameExposureEv by preferenceValue { it.hdrPlusShortFrameExposureEv }
     val mlAeMaxHdrRatio by preferenceValue { it.mlAeMaxHdrRatio }
     var multipleExposureCount by rememberPreference(UserPreferences::multipleExposureCount)
     var enableDevelopAnimation by rememberPreference(UserPreferences::enableDevelopAnimation)
@@ -416,7 +422,8 @@ fun SettingsScreen(
     val defaultVirtualAperture by preferenceValue { it.defaultVirtualAperture }
     val rawBaselineLutId by preferenceValue { it.rawBaselineLutId }
     val rawDcpId by preferenceValue { it.rawDcpId }
-    val rawDcpIdsByLens by preferenceValue { it.rawDcpIdsByLens }
+    val rawCalibrationDcpId by preferenceValue { it.rawCalibrationDcpId }
+    val rawCalibrationDcpIdsByLens by preferenceValue { it.rawCalibrationDcpIdsByLens }
     val rawTuningConfiguration by preferenceValue { it.rawTuningConfiguration }
     val rawTuningProfileId by preferenceValue { it.rawTuningProfileId }
     val rawHncsFilmCurveMode by preferenceValue { it.rawHncsFilmCurveMode }
@@ -441,6 +448,8 @@ fun SettingsScreen(
     val rawFotufilmDocument by viewModel.rawFotufilmDocument.collectAsState()
     val rawMaxOutputScale by viewModel.rawMaxOutputScale.collectAsState()
     val rawOutputUpscaleMode by preferenceValue { it.rawOutputUpscaleMode }
+    val rawProcessingMode by preferenceValue { it.rawProcessingMode }
+    val rawDemosaicAlgorithm by preferenceValue { it.rawDemosaicAlgorithm }
     val rawDigitalZoomResamplingEnabled by preferenceValue { it.rawDigitalZoomResamplingEnabled }
     val rawColorCalibrationMode by preferenceValue { it.rawColorCalibrationMode }
     val availableDcps = viewModel.availableDcps
@@ -528,6 +537,7 @@ fun SettingsScreen(
     var showAddIszLensDialog by remember { mutableStateOf(false) }
     var showExternalLensStabilizationDialog by remember { mutableStateOf(false) }
     var showCustomVendorKeysDialog by remember { mutableStateOf(false) }
+    var showCustomSessionModesDialog by remember { mutableStateOf(false) }
     var backupOperation by remember { mutableStateOf<BackupOperation?>(null) }
     var showBackupSelectionDialog by rememberSaveable { mutableStateOf(false) }
     var availableBackupCategories by rememberSaveable { mutableStateOf(emptyList<String>()) }
@@ -684,11 +694,12 @@ fun SettingsScreen(
         }
     }
 
+    var pendingImportDcpRole by remember { mutableStateOf(DcpRole.PROFILE) }
     val importDcpLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            viewModel.importRawDcps(uris) { importedDcps, failedCount ->
+            viewModel.importRawDcps(uris, targetRole = pendingImportDcpRole) { importedDcps, failedCount ->
                 when {
                     importedDcps.size == 1 && failedCount == 0 -> {
                         android.widget.Toast.makeText(
@@ -828,12 +839,6 @@ fun SettingsScreen(
     }
     var jpgMultiFrameDenoiseOutputScaleUi by remember(jpgMultiFrameDenoiseOutputScale) {
         mutableStateOf(MultiFrameConfig.normalizeOutputScale(jpgMultiFrameDenoiseOutputScale))
-    }
-    var hdrPlusLongFrameExposureEvUi by remember(hdrPlusLongFrameExposureEv) {
-        mutableStateOf(hdrPlusLongFrameExposureEv)
-    }
-    var hdrPlusShortFrameExposureEvUi by remember(hdrPlusShortFrameExposureEv) {
-        mutableStateOf(hdrPlusShortFrameExposureEv)
     }
     var mlAeMaxHdrRatioUi by remember(mlAeMaxHdrRatio) {
         mutableStateOf(mlAeMaxHdrRatio)
@@ -1453,6 +1458,20 @@ fun SettingsScreen(
                             ),
                             onClick = { showCustomVendorKeysDialog = true }
                         )
+
+                        HorizontalDivider(
+                            color = Color.White.copy(alpha = 0.1f),
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        )
+
+                        NavigationSettingItem(
+                            title = stringResource(R.string.settings_custom_session_modes),
+                            description = stringResource(
+                                R.string.settings_custom_session_modes_description,
+                                customSessionModeSettings.rules.size
+                            ),
+                            onClick = { showCustomSessionModesDialog = true }
+                        )
                     }
                 }
 
@@ -2018,11 +2037,57 @@ fun SettingsScreen(
                     // 照片模式设置
                     var photoCaptureTemplate by rememberPreference(UserPreferences::photoCaptureTemplate)
                     var photoCaptureIntent by rememberPreference(UserPreferences::photoCaptureIntent)
+                    val photoPreviewResolutions by preferenceValue { it.photoPreviewResolutions }
+                    val photoCaptureResolutions by preferenceValue { it.photoCaptureResolutions }
                     val photoCaptureCapabilities by viewModel.photoCaptureCapabilities.collectAsState()
                     SettingsSection(
                         title = stringResource(R.string.settings_section_photo_mode),
                         showTitle = false
                     ) {
+                        PhotoResolutionSetting(
+                            title = stringResource(R.string.settings_photo_preview_resolution),
+                            description = stringResource(R.string.settings_photo_preview_resolution_description),
+                            cameras = state.availableCameras,
+                            selectedResolutions = photoPreviewResolutions,
+                            showMegapixels = false,
+                            choicesProvider = { camera ->
+                                val options = viewModel.getPhotoResolutionOptions(camera)
+                                PhotoResolutionChoices(
+                                    choices = options.previewSizes.map { PhotoResolutionChoice(it) },
+                                    autoSize = options.autoPreviewSize,
+                                )
+                            },
+                            onResolutionSelected = viewModel::setPhotoPreviewResolution,
+                        )
+
+                        HorizontalDivider(
+                            color = Color.White.copy(alpha = 0.1f),
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        )
+
+                        PhotoResolutionSetting(
+                            title = stringResource(R.string.settings_photo_capture_resolution),
+                            description = stringResource(R.string.settings_photo_capture_resolution_description),
+                            cameras = state.availableCameras,
+                            selectedResolutions = photoCaptureResolutions,
+                            showMegapixels = true,
+                            choicesProvider = { camera ->
+                                val options = viewModel.getPhotoResolutionOptions(camera)
+                                PhotoResolutionChoices(
+                                    choices = options.captureSizes.map {
+                                        PhotoResolutionChoice(it.size, isHighResolution = it.isHighResolution)
+                                    },
+                                    autoSize = options.autoCaptureSize,
+                                )
+                            },
+                            onResolutionSelected = viewModel::setPhotoCaptureResolution,
+                        )
+
+                        HorizontalDivider(
+                            color = Color.White.copy(alpha = 0.1f),
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
+
                         QualityLevelSetting(
                             title = stringResource(R.string.settings_photo_capture_template),
                             description = stringResource(R.string.settings_photo_capture_template_description),
@@ -2163,6 +2228,7 @@ fun SettingsScreen(
 
                 SettingsPage.PROFESSIONAL_MODE -> {
                     val rawTuningProfileModified by viewModel.rawTuningProfileModified.collectAsState()
+                    val isMultiFrameProMode = rawProcessingMode.isMultiFrame
                     SettingsSection(
                         title = stringResource(R.string.settings_raw_tuning_title),
                         showTitle = false,
@@ -2182,9 +2248,83 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(24.dp))
 
                     SettingsSection(
-                        title = stringResource(R.string.settings_raw_preview_stream),
-                        showTitle = false,
+                        title = stringResource(R.string.settings_professional_group_capture_processing)
                     ) {
+                        QualityLevelSetting(
+                            title = stringResource(R.string.settings_raw_processing_mode),
+                            description = stringResource(R.string.settings_raw_processing_mode_description),
+                            levels = listOf(
+                                RawProcessingMode.HIGH_QUALITY to stringResource(
+                                    R.string.settings_raw_processing_mode_high_quality
+                                ),
+                                RawProcessingMode.FAST to stringResource(
+                                    R.string.settings_raw_processing_mode_fast
+                                ),
+                            ),
+                            currentLevel = rawProcessingMode,
+                            onLevelSelected = viewModel::setRawProcessingMode,
+                        )
+
+                        if (isMultiFrameProMode) {
+                            HorizontalDivider(
+                                color = Color.White.copy(alpha = 0.1f),
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+
+                            RawTuningSlider(
+                                lensId = null,
+                                title = stringResource(R.string.settings_hdr_plus_frame_count),
+                                description = stringResource(
+                                    R.string.settings_hdr_plus_frame_count_description
+                                ),
+                                value = proRawTuningValues.hdrPlusFrameCount.toFloat(),
+                                valueRange = MultiFrameConfig.MIN_HDR_PLUS_FRAME_COUNT.toFloat()..
+                                    MultiFrameConfig.MAX_FRAME_COUNT.toFloat(),
+                                resetValue = proRawTuningResetValues.hdrPlusFrameCount.toFloat(),
+                                onCommit = { count ->
+                                    editProRawTuning { it.copy(hdrPlusFrameCount = count?.roundToInt()) }
+                                },
+                                integerValue = true,
+                            )
+
+                            HorizontalDivider(
+                                color = Color.White.copy(alpha = 0.1f),
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+
+                            SwitchSettingItem(
+                                title = stringResource(R.string.settings_hdr_plus_bracket_exposure),
+                                description = stringResource(R.string.settings_hdr_plus_bracket_exposure_description),
+                                checked = hdrPlusBracketExposureEnabled,
+                                onCheckedChange = viewModel::setHdrPlusBracketExposureEnabled,
+                            )
+                        } else {
+                            HorizontalDivider(
+                                color = Color.White.copy(alpha = 0.1f),
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+
+                            QualityLevelSetting(
+                                title = stringResource(R.string.settings_raw_demosaic_algorithm),
+                                description = stringResource(R.string.settings_raw_demosaic_algorithm_description),
+                                levels = listOf(
+                                    RawDemosaicAlgorithm.SABRE_RESOLVE to stringResource(
+                                        R.string.settings_raw_demosaic_algorithm_standard
+                                    ),
+                                    RawDemosaicAlgorithm.VGN to stringResource(
+                                        R.string.settings_raw_demosaic_algorithm_fine
+                                    ),
+                                ),
+                                currentLevel = rawDemosaicAlgorithm,
+                                onLevelSelected = viewModel::setRawDemosaicAlgorithm,
+                            )
+                        }
+
+                        HorizontalDivider(
+                            color = Color.White.copy(alpha = 0.1f),
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
+
                         QualityLevelSetting(
                             title = stringResource(R.string.settings_raw_preview_stream),
                             description = stringResource(R.string.settings_raw_preview_stream_description),
@@ -2219,97 +2359,8 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(24.dp))
 
                     SettingsSection(
-                        title = stringResource(R.string.settings_professional_group_max_hdr)
+                        title = stringResource(R.string.settings_professional_group_exposure_dr)
                     ) {
-                        QualityLevelSetting(
-                            title = stringResource(R.string.settings_raw_max_spatial_mode),
-                            description = null,
-                            levels = listOf(
-                                MgcRawMaxMode.SPATIAL to stringResource(R.string.settings_raw_max_mode_spatial),
-                                MgcRawMaxMode.SABRE to stringResource(R.string.settings_raw_max_mode_sabre),
-                            ),
-                            currentLevel = hdrPlusMergeMode,
-                            onLevelSelected = viewModel::setHdrPlusMergeMode,
-                        )
-
-                        HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.1f),
-                            modifier = Modifier.padding(vertical = 12.dp)
-                        )
-
-                        RawTuningSlider(
-                            lensId = null,
-                            title = stringResource(R.string.settings_hdr_plus_frame_count),
-                            description = stringResource(
-                                R.string.settings_hdr_plus_frame_count_description
-                            ),
-                            value = proRawTuningValues.hdrPlusFrameCount.toFloat(),
-                            valueRange = (if (hdrPlusBracketExposureEnabled) {
-                                MultiFrameConfig.MIN_HDR_PLUS_BRACKET_FRAME_COUNT
-                            } else {
-                                MultiFrameConfig.MIN_HDR_PLUS_FRAME_COUNT
-                            }).toFloat()..
-                                MultiFrameConfig.MAX_FRAME_COUNT.toFloat(),
-                            resetValue = proRawTuningResetValues.hdrPlusFrameCount.toFloat(),
-                            onCommit = { count ->
-                                editProRawTuning { it.copy(hdrPlusFrameCount = count?.roundToInt()) }
-                            },
-                            integerValue = true,
-                        )
-
-                        HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.1f),
-                            modifier = Modifier.padding(vertical = 12.dp)
-                        )
-
-                        SwitchSettingItem(
-                            title = stringResource(R.string.settings_hdr_plus_bracket_exposure),
-                            description = stringResource(R.string.settings_hdr_plus_bracket_exposure_description),
-                            checked = hdrPlusBracketExposureEnabled,
-                            onCheckedChange = viewModel::setHdrPlusBracketExposureEnabled,
-                        )
-
-                        if (hdrPlusBracketExposureEnabled) {
-                            HorizontalDivider(
-                                color = Color.White.copy(alpha = 0.1f),
-                                modifier = Modifier.padding(vertical = 12.dp)
-                            )
-                            SliderSettingItem(
-                                title = stringResource(R.string.settings_hdr_plus_long_frame_ev),
-                                description = stringResource(R.string.settings_hdr_plus_long_frame_ev_description),
-                                value = hdrPlusLongFrameExposureEvUi,
-                                valueRange = MultiFrameConfig.MIN_LONG_FRAME_EXPOSURE_EV..
-                                    MultiFrameConfig.MAX_LONG_FRAME_EXPOSURE_EV,
-                                onValueChange = { hdrPlusLongFrameExposureEvUi = (it * 10f).roundToInt() / 10f },
-                                onValueChangeFinished = {
-                                    viewModel.setHdrPlusLongFrameExposureEv(hdrPlusLongFrameExposureEvUi)
-                                },
-                                resetValue = MultiFrameConfig.LONG_FRAME_EXPOSURE_EV.toFloat(),
-                                valueTextFormatter = { String.format(Locale.getDefault(), "+%.1f EV", it) },
-                            )
-                            HorizontalDivider(
-                                color = Color.White.copy(alpha = 0.1f),
-                                modifier = Modifier.padding(vertical = 12.dp)
-                            )
-                            SliderSettingItem(
-                                title = stringResource(R.string.settings_hdr_plus_short_frame_ev),
-                                description = stringResource(R.string.settings_hdr_plus_short_frame_ev_description),
-                                value = hdrPlusShortFrameExposureEvUi,
-                                valueRange = MultiFrameConfig.MIN_SHORT_FRAME_EXPOSURE_EV..
-                                    MultiFrameConfig.MAX_SHORT_FRAME_EXPOSURE_EV,
-                                onValueChange = { hdrPlusShortFrameExposureEvUi = (it * 10f).roundToInt() / 10f },
-                                onValueChangeFinished = {
-                                    viewModel.setHdrPlusShortFrameExposureEv(hdrPlusShortFrameExposureEvUi)
-                                },
-                                resetValue = MultiFrameConfig.DEFAULT_SHORT_FRAME_EXPOSURE_EV,
-                                valueTextFormatter = { String.format(Locale.getDefault(), "%.1f EV", it) },
-                            )
-                        }
-
-                        HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.1f),
-                            modifier = Modifier.padding(vertical = 12.dp)
-                        )
                         val effectiveExposureMode = userPreferences.rawAdaptiveExposureModeForLens(
                             state.currentCameraId, state.getCurrentCameraInfo()?.sensorSizeGroup,
                         )
@@ -2319,8 +2370,6 @@ fun SettingsScreen(
                             levels = listOf(
                                 RawAdaptiveExposureMode.HDR_NET to
                                     stringResource(R.string.settings_raw_adaptive_exposure_mode_hdrnet),
-                                RawAdaptiveExposureMode.QUALCOMM_ADRC to
-                                    stringResource(R.string.settings_raw_adaptive_exposure_mode_qualcomm_adrc),
                                 RawAdaptiveExposureMode.GOOGLE_LTM to
                                     stringResource(R.string.settings_raw_adaptive_exposure_mode_google_ltm),
                                 RawAdaptiveExposureMode.OFF to stringResource(R.string.video_option_off),
@@ -2403,89 +2452,68 @@ fun SettingsScreen(
                     SettingsSection(
                         title = stringResource(R.string.settings_professional_group_image_quality)
                     ) {
-                        QualityLevelSetting(
-                            title = stringResource(R.string.settings_raw_color_calibration_mode),
-                            description = stringResource(
-                                R.string.settings_raw_color_calibration_mode_description
-                            ),
-                            levels = listOf(
-                                RawColorCalibrationMode.AUTO to stringResource(
-                                    R.string.settings_raw_color_calibration_mode_auto
+                        if (isMultiFrameProMode) {
+                            QualityLevelSetting(
+                                title = stringResource(R.string.settings_raw_output_upscale_mode),
+                                description = stringResource(
+                                    R.string.settings_raw_output_upscale_mode_description
                                 ),
-                                RawColorCalibrationMode.DNG_DEFAULT to stringResource(
-                                    R.string.settings_raw_color_calibration_mode_dng_default
+                                levels = listOf(
+                                    RawOutputUpscaleMode.LANCZOS3 to stringResource(
+                                        R.string.settings_raw_output_upscale_mode_lanczos
+                                    ),
+                                    RawOutputUpscaleMode.MGC_RAISR to stringResource(
+                                        R.string.settings_raw_output_upscale_mode_raisr
+                                    ),
                                 ),
-                                RawColorCalibrationMode.BUILT_IN to stringResource(
-                                    R.string.settings_raw_color_calibration_mode_built_in
+                                currentLevel = rawOutputUpscaleMode,
+                                onLevelSelected = viewModel::setRawOutputUpscaleMode,
+                            )
+
+                            HorizontalDivider(
+                                color = Color.White.copy(alpha = 0.1f),
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+
+                            val valueFormat = stringResource(R.string.settings_raw_max_output_scale_value)
+                            val raisrUpscaleActive = rawOutputUpscaleMode.isMgcRaisr
+                            SliderSettingItem(
+                                title = stringResource(R.string.settings_raw_max_output_scale),
+                                description = stringResource(
+                                    if (raisrUpscaleActive) {
+                                        R.string.settings_raw_max_output_scale_description_raisr
+                                    } else {
+                                        R.string.settings_raw_max_output_scale_description
+                                    }
                                 ),
-                            ),
-                            currentLevel = rawColorCalibrationMode,
-                            onLevelSelected = { preferencesRepository.updateAsync { this.rawColorCalibrationMode = it } },
-                        )
-                        HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.1f),
-                            modifier = Modifier.padding(vertical = 12.dp)
-                        )
+                                value = rawMaxOutputScaleUi,
+                                valueRange = MultiFrameConfig.MIN_OUTPUT_SCALE..MultiFrameConfig.MAX_OUTPUT_SCALE,
+                                resetValue = proRawTuningResetValues.requestedRawMaxOutputScale,
+                                onResetValue = { scale ->
+                                    rawMaxOutputScaleUi = scale
+                                    viewModel.setRawMaxOutputScale(scale)
+                                },
+                                onValueChange = {
+                                    rawMaxOutputScaleUi = MultiFrameConfig.normalizeOutputScale(it)
+                                },
+                                onValueChangeFinished = {
+                                    viewModel.setRawMaxOutputScale(rawMaxOutputScaleUi)
+                                },
+                                valueTextFormatter = { scale -> String.format(valueFormat, scale) },
+                                enabled = !raisrUpscaleActive,
+                            )
+
+                            HorizontalDivider(
+                                color = Color.White.copy(alpha = 0.1f),
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+                        }
 
                         SwitchSettingItem(
                             title = stringResource(R.string.settings_raw_digital_zoom_resampling),
                             description = stringResource(R.string.settings_raw_digital_zoom_resampling_description),
                             checked = rawDigitalZoomResamplingEnabled,
                             onCheckedChange = { preferencesRepository.updateAsync { this.rawDigitalZoomResamplingEnabled = it } },
-                        )
-                        HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.1f),
-                            modifier = Modifier.padding(vertical = 12.dp)
-                        )
-
-                        QualityLevelSetting(
-                            title = stringResource(R.string.settings_raw_output_upscale_mode),
-                            description = stringResource(
-                                R.string.settings_raw_output_upscale_mode_description
-                            ),
-                            levels = listOf(
-                                RawOutputUpscaleMode.LANCZOS3 to stringResource(
-                                    R.string.settings_raw_output_upscale_mode_lanczos
-                                ),
-                                RawOutputUpscaleMode.MGC_RAISR to stringResource(
-                                    R.string.settings_raw_output_upscale_mode_raisr
-                                ),
-                            ),
-                            currentLevel = rawOutputUpscaleMode,
-                            onLevelSelected = viewModel::setRawOutputUpscaleMode,
-                        )
-
-                        HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.1f),
-                            modifier = Modifier.padding(vertical = 12.dp)
-                        )
-
-                        val valueFormat = stringResource(R.string.settings_raw_max_output_scale_value)
-                        val raisrUpscaleActive = rawOutputUpscaleMode.isMgcRaisr
-                        SliderSettingItem(
-                            title = stringResource(R.string.settings_raw_max_output_scale),
-                            description = stringResource(
-                                if (raisrUpscaleActive) {
-                                    R.string.settings_raw_max_output_scale_description_raisr
-                                } else {
-                                    R.string.settings_raw_max_output_scale_description
-                                }
-                            ),
-                            value = rawMaxOutputScaleUi,
-                            valueRange = MultiFrameConfig.MIN_OUTPUT_SCALE..MultiFrameConfig.MAX_OUTPUT_SCALE,
-                            resetValue = proRawTuningResetValues.requestedRawMaxOutputScale,
-                            onResetValue = { scale ->
-                                rawMaxOutputScaleUi = scale
-                                viewModel.setRawMaxOutputScale(scale)
-                            },
-                            onValueChange = {
-                                rawMaxOutputScaleUi = MultiFrameConfig.normalizeOutputScale(it)
-                            },
-                            onValueChangeFinished = {
-                                viewModel.setRawMaxOutputScale(rawMaxOutputScaleUi)
-                            },
-                            valueTextFormatter = { scale -> String.format(valueFormat, scale) },
-                            enabled = !raisrUpscaleActive,
                         )
 
                         HorizontalDivider(
@@ -2507,12 +2535,12 @@ fun SettingsScreen(
                             },
                         )
 
-                        HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.1f),
-                            modifier = Modifier.padding(vertical = 12.dp)
-                        )
-
                         if (availableRawNoiseProfiles.isNotEmpty()) {
+                            HorizontalDivider(
+                                color = Color.White.copy(alpha = 0.1f),
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+
                             val cameras = state.availableCameras.distinctBy { it.cameraId }
                             val profileIdsByLens = cameras.mapNotNull { camera ->
                                 val lensId = camera.cameraId
@@ -2567,11 +2595,12 @@ fun SettingsScreen(
                                     fontSize = 13.sp,
                                 )
                             }
-                            HorizontalDivider(
-                                color = Color.White.copy(alpha = 0.1f),
-                                modifier = Modifier.padding(vertical = 12.dp)
-                            )
                         }
+
+                        HorizontalDivider(
+                            color = Color.White.copy(alpha = 0.1f),
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
 
                         RawTuningSlider(
                             lensId = null,
@@ -2585,6 +2614,41 @@ fun SettingsScreen(
                             onCommit = { strength ->
                                 editProRawTuning { it.copy(rawMaxNoiseReduction = strength) }
                             },
+                        )
+
+                        val proLumaDenoiseScope = if (isMultiFrameProMode) {
+                            LumaDenoiseScope.RAW_MAX
+                        } else {
+                            LumaDenoiseScope.SINGLE_FRAME
+                        }
+                        val proLumaCurve = remember(rawTuningConfiguration, proLumaDenoiseScope) {
+                            RawLumaDenoiseCurve.fromProfile(
+                                rawTuningConfiguration.imagingForLens(null).profile,
+                                proLumaDenoiseScope,
+                            )
+                        }
+                        val proDefaultLumaCurve = remember(proLumaDenoiseScope) {
+                            RawLumaDenoiseCurve.fromProfile(
+                                RawTuningConfiguration.bundled.imagingForLens(null).profile,
+                                proLumaDenoiseScope,
+                            )
+                        }
+                        LumaDenoiseCurveDetailEditor(
+                            curve = proLumaCurve,
+                            defaultCurve = proDefaultLumaCurve,
+                            onCommitCurve = { updated ->
+                                editProRawTuning { override ->
+                                    override.copy(
+                                        imaging = RawLumaDenoiseCurve.patchCommonImagingOverride(
+                                            currentOverrideJson = override.imaging,
+                                            scope = proLumaDenoiseScope,
+                                            updatedCurve = updated,
+                                            defaultCurve = proDefaultLumaCurve,
+                                        ),
+                                    )
+                                }
+                            },
+                            stateKey = proLumaDenoiseScope,
                         )
 
                         HorizontalDivider(
@@ -2633,7 +2697,8 @@ fun SettingsScreen(
                     ) {
                         RawRenderingEngineSettingsPanel(
                             selectedDcpId = rawDcpId,
-                            rawDcpIdsByLens = rawDcpIdsByLens,
+                            selectedCalibrationDcpId = rawCalibrationDcpId,
+                            rawCalibrationDcpIdsByLens = rawCalibrationDcpIdsByLens,
                             dcpLensOptions = rawDcpLensOptions(state.availableCameras),
                             availableDcps = availableDcps,
                             rawRenderingEngine = rawColorEngine,
@@ -2643,8 +2708,12 @@ fun SettingsScreen(
                                 ?: SpectralFilmSelection(rawSpectralFilmStock ?: "kodak_portra_400"),
                             spectralFilmPrint = rawSpectralFilmPrint ?: "kodak_portra_endura",
                             onSelectDcp = { viewModel.setRawDcpId(it) },
-                            onRawDcpIdsByLensChange = { viewModel.setRawDcpIdsByLens(it) },
-                            onImportDcp = { importDcpLauncher.launch(arrayOf("*/*")) },
+                            onSelectCalibrationDcp = { viewModel.setRawCalibrationDcpId(it) },
+                            onRawCalibrationDcpIdsByLensChange = { viewModel.setRawCalibrationDcpIdsByLens(it) },
+                            onImportDcp = { targetRole ->
+                                pendingImportDcpRole = targetRole
+                                importDcpLauncher.launch(arrayOf("*/*"))
+                            },
                             onDeleteDcp = { dcp ->
                                 viewModel.deleteRawDcp(dcp.id) { success ->
                                     android.widget.Toast.makeText(
@@ -2720,6 +2789,31 @@ fun SettingsScreen(
                     SettingsSection(
                         title = stringResource(R.string.settings_raw_group_sensor_correction)
                     ) {
+                        QualityLevelSetting(
+                            title = stringResource(R.string.settings_raw_color_calibration_mode),
+                            description = stringResource(
+                                R.string.settings_raw_color_calibration_mode_description
+                            ),
+                            levels = listOf(
+                                RawColorCalibrationMode.AUTO to stringResource(
+                                    R.string.settings_raw_color_calibration_mode_auto
+                                ),
+                                RawColorCalibrationMode.DNG_DEFAULT to stringResource(
+                                    R.string.settings_raw_color_calibration_mode_dng_default
+                                ),
+                                RawColorCalibrationMode.BUILT_IN to stringResource(
+                                    R.string.settings_raw_color_calibration_mode_built_in
+                                ),
+                            ),
+                            currentLevel = rawColorCalibrationMode,
+                            onLevelSelected = { preferencesRepository.updateAsync { this.rawColorCalibrationMode = it } },
+                        )
+
+                        HorizontalDivider(
+                            modifier = Modifier.padding(vertical = 12.dp),
+                            color = Color.White.copy(alpha = 0.1f)
+                        )
+
                         SwitchSettingItem(
                             title = stringResource(R.string.settings_raw_lens_shading_correction),
                             description = stringResource(R.string.settings_raw_lens_shading_correction_description),
@@ -2898,7 +2992,23 @@ fun SettingsScreen(
 
                             BackgroundSetting(
                                 viewModel = viewModel,
-                                modifier = Modifier.padding(bottom = 16.dp)
+                                modifier = Modifier.padding(bottom = 12.dp)
+                            )
+
+                            HorizontalDivider(
+                                color = Color.White.copy(alpha = 0.1f),
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+
+                            SwitchSettingItem(
+                                title = stringResource(R.string.settings_classic_viewfinder_rounded_corners),
+                                description = stringResource(R.string.settings_classic_viewfinder_rounded_corners_description),
+                                checked = userPreferences.classicViewfinderRoundedCorners,
+                                onCheckedChange = { enabled ->
+                                    preferencesRepository.updateAsync {
+                                        this.classicViewfinderRoundedCorners = enabled
+                                    }
+                                }
                             )
                         }
 
@@ -3394,6 +3504,17 @@ fun SettingsScreen(
         )
     }
 
+    if (showCustomSessionModesDialog) {
+        CustomSessionModesDialog(
+            availableCameras = state.availableCameras,
+            settings = customSessionModeSettings,
+            showOppoSuperStabilizationNote = DeviceUtil.isOppo && userPreferences.effectiveOppoSuperStabilizationEnabled,
+            onSave = viewModel::upsertCustomSessionMode,
+            onDelete = viewModel::removeCustomSessionMode,
+            onDismiss = { showCustomSessionModesDialog = false }
+        )
+    }
+
     LaunchedEffect(rawBaselineLutId) {
         if (rawBaselineLutId == null) {
             showRawBaselineRecipeEditor = false
@@ -3501,7 +3622,8 @@ private fun SettingsCategoryOverview(
         NavigationSettingItem(
             title = stringResource(R.string.settings_section_professional_mode),
             description = listOf(
-                stringResource(R.string.settings_professional_group_max_hdr),
+                stringResource(R.string.settings_professional_group_capture_processing),
+                stringResource(R.string.settings_professional_group_exposure_dr),
                 stringResource(R.string.settings_professional_group_image_quality),
                 stringResource(R.string.settings_raw_group_development),
                 stringResource(R.string.settings_raw_group_capture_output),
@@ -4572,6 +4694,306 @@ private fun PremiumCard(
     }
 }
 
+
+@Composable
+private fun CustomSessionModesDialog(
+    availableCameras: List<CameraInfo>,
+    settings: CustomSessionModeSettings,
+    showOppoSuperStabilizationNote: Boolean,
+    onSave: (CustomSessionModeRule, CustomSessionModeRule?) -> Unit,
+    onDelete: (CustomSessionModeTarget, String?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var showEditor by remember { mutableStateOf(false) }
+    var editingRule by remember { mutableStateOf<CustomSessionModeRule?>(null) }
+    var target by remember { mutableStateOf(CustomSessionModeTarget.PHOTO) }
+    var sessionModeText by remember { mutableStateOf("") }
+    var lensId by remember { mutableStateOf<String?>(null) }
+
+    val lensIds = remember(availableCameras, settings.rules) {
+        (availableCameras.map { it.cameraId } + settings.rules.mapNotNull { it.lensId })
+            .distinct()
+    }
+    val allLensesLabel = stringResource(R.string.settings_custom_vendor_key_all_lenses)
+    val photoTargetLabel = stringResource(R.string.settings_custom_session_mode_target_photo)
+    val professionalTargetLabel = stringResource(R.string.settings_custom_session_mode_target_professional)
+    val videoTargetLabel = stringResource(R.string.settings_custom_session_mode_target_video)
+    val regularModeLabel = stringResource(R.string.settings_custom_session_mode_regular)
+    val targetOptions = listOf(
+        CustomSessionModeTarget.PHOTO to photoTargetLabel,
+        CustomSessionModeTarget.PROFESSIONAL to professionalTargetLabel,
+        CustomSessionModeTarget.VIDEO to videoTargetLabel,
+    )
+    val lensOptions = listOf<String?>(null) + lensIds
+    val lensLabels = lensOptions.map { id ->
+        id to if (id == null) {
+            allLensesLabel
+        } else {
+            stringResource(R.string.settings_custom_vendor_key_lens_id, id)
+        }
+    }
+
+    fun beginAdd() {
+        editingRule = null
+        target = CustomSessionModeTarget.PHOTO
+        sessionModeText = ""
+        lensId = null
+        showEditor = true
+    }
+
+    fun beginEdit(rule: CustomSessionModeRule) {
+        editingRule = rule
+        target = rule.target
+        sessionModeText = rule.sessionMode.toString()
+        lensId = rule.lensId
+        showEditor = true
+    }
+
+    val parsedMode = CustomSessionModeRule.parseSessionMode(sessionModeText)
+    val isModeValid = parsedMode != null
+    val hasDuplicate = settings.rules.any { existing ->
+        val isEditingSameRule = editingRule?.sameScope(existing) == true
+        !isEditingSameRule && existing.sameScope(target, lensId)
+    }
+    val isDraftValid = isModeValid && !hasDuplicate
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = stringResource(
+                    if (showEditor) {
+                        R.string.settings_custom_session_mode_editor_title
+                    } else {
+                        R.string.settings_custom_session_modes
+                    }
+                )
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 560.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_custom_session_modes_warning),
+                    color = Color(0xFFFFB74D),
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                if (showEditor) {
+                    DropdownSettingItem(
+                        title = stringResource(R.string.settings_custom_session_mode_target),
+                        description = stringResource(
+                            when (target) {
+                                CustomSessionModeTarget.PHOTO ->
+                                    R.string.settings_custom_session_mode_target_photo_description
+                                CustomSessionModeTarget.PROFESSIONAL ->
+                                    R.string.settings_custom_session_mode_target_professional_description
+                                CustomSessionModeTarget.VIDEO ->
+                                    R.string.settings_custom_session_mode_target_video_description
+                            }
+                        ),
+                        value = targetOptions.first { it.first == target }.second,
+                        options = targetOptions.map { it.second },
+                        isLoading = false,
+                        onExpanded = {},
+                        onOptionSelected = { selected ->
+                            targetOptions.firstOrNull { it.second == selected }?.let {
+                                target = it.first
+                            }
+                        }
+                    )
+
+                    if (showOppoSuperStabilizationNote && target == CustomSessionModeTarget.VIDEO) {
+                        Text(
+                            text = stringResource(R.string.settings_custom_session_mode_oppo_override_note),
+                            color = Color.White.copy(alpha = 0.65f),
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                    }
+
+                    DropdownSettingItem(
+                        title = stringResource(R.string.settings_custom_vendor_key_lens),
+                        value = lensLabels.firstOrNull { it.first == lensId }?.second ?: allLensesLabel,
+                        options = lensLabels.map { it.second },
+                        isLoading = false,
+                        onExpanded = {},
+                        onOptionSelected = { selected ->
+                            lensLabels.firstOrNull { it.second == selected }?.let {
+                                lensId = it.first
+                            }
+                        }
+                    )
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    androidx.compose.material3.OutlinedTextField(
+                        value = sessionModeText,
+                        onValueChange = { sessionModeText = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text(stringResource(R.string.settings_custom_session_mode_value)) },
+                        placeholder = { Text(stringResource(R.string.settings_custom_session_mode_placeholder)) },
+                        supportingText = {
+                            Text(
+                                when {
+                                    hasDuplicate ->
+                                        stringResource(R.string.settings_custom_session_mode_duplicate)
+                                    sessionModeText.isBlank() ->
+                                        stringResource(R.string.settings_custom_session_mode_value_description)
+                                    parsedMode == null ->
+                                        stringResource(R.string.settings_custom_session_mode_invalid_value)
+                                    parsedMode == CustomSessionModeRule.SESSION_MODE_REGULAR ->
+                                        regularModeLabel
+                                    else ->
+                                        stringResource(
+                                            R.string.settings_custom_session_mode_parsed_preview,
+                                            parsedMode,
+                                            CustomSessionModeRule.formatHex(parsedMode)
+                                        )
+                                }
+                            )
+                        },
+                        isError = hasDuplicate || (sessionModeText.isNotBlank() && !isModeValid),
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                        colors = customVendorKeyTextFieldColors()
+                    )
+                } else {
+                    if (settings.rules.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.settings_custom_session_modes_empty),
+                            color = Color.White.copy(alpha = 0.6f),
+                            fontSize = 14.sp,
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
+                    } else {
+                        settings.rules.forEachIndexed { index, rule ->
+                            if (index > 0) {
+                                HorizontalDivider(
+                                    color = Color.White.copy(alpha = 0.08f),
+                                    modifier = Modifier.padding(vertical = 8.dp)
+                                )
+                            }
+                            val ruleTargetLabel = when (rule.target) {
+                                CustomSessionModeTarget.PHOTO -> photoTargetLabel
+                                CustomSessionModeTarget.PROFESSIONAL -> professionalTargetLabel
+                                CustomSessionModeTarget.VIDEO -> videoTargetLabel
+                            }
+                            val ruleLensLabel = lensLabels.firstOrNull { it.first == rule.lensId }
+                                ?.second
+                                ?: rule.lensId.orEmpty()
+                            val modeTitle = if (rule.sessionMode == CustomSessionModeRule.SESSION_MODE_REGULAR) {
+                                regularModeLabel
+                            } else {
+                                CustomSessionModeRule.formatDisplay(rule.sessionMode)
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable { beginEdit(rule) }
+                                        .padding(vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = modeTitle,
+                                        color = Color.White,
+                                        fontSize = 14.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = stringResource(
+                                            R.string.settings_custom_session_mode_summary,
+                                            ruleTargetLabel,
+                                            ruleLensLabel
+                                        ),
+                                        color = Color.White.copy(alpha = 0.6f),
+                                        fontSize = 12.sp,
+                                        lineHeight = 17.sp
+                                    )
+                                }
+                                IconButton(onClick = { beginEdit(rule) }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = stringResource(R.string.edit),
+                                        tint = Color.White.copy(alpha = 0.7f)
+                                    )
+                                }
+                                IconButton(onClick = { onDelete(rule.target, rule.lensId) }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = stringResource(R.string.delete),
+                                        tint = Color(0xFFFF8A80)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    TextButton(
+                        onClick = ::beginAdd,
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.settings_custom_session_mode_add))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (showEditor) {
+                TextButton(
+                    enabled = isDraftValid,
+                    onClick = {
+                        val validMode = parsedMode ?: return@TextButton
+                        onSave(
+                            CustomSessionModeRule(
+                                target = target,
+                                sessionMode = validMode,
+                                lensId = lensId
+                            ),
+                            editingRule
+                        )
+                        showEditor = false
+                    }
+                ) {
+                    Text(stringResource(R.string.save))
+                }
+            } else {
+                TextButton(onClick = onDismiss) {
+                    Text(stringResource(R.string.close))
+                }
+            }
+        },
+        dismissButton = if (showEditor) {
+            {
+                TextButton(onClick = { showEditor = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        } else {
+            null
+        }
+    )
+}
 
 @Composable
 private fun CustomVendorKeysDialog(

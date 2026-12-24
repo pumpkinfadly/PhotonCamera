@@ -63,12 +63,17 @@ import com.hinnka.mycamera.model.toEffectParams
 import com.hinnka.mycamera.model.withoutIndependentEffects
 import com.hinnka.mycamera.processor.DenoiseStrength
 import com.hinnka.mycamera.processor.BokehStyle
+import com.hinnka.mycamera.raw.CanonPictureStyle
 import com.hinnka.mycamera.raw.DcpInfo
 import com.hinnka.mycamera.raw.HncsFilmCurveMode
 import com.hinnka.mycamera.raw.HncsRenderIntent
 import com.hinnka.mycamera.raw.HncsProfileManager
+import com.hinnka.mycamera.raw.LumixPhotoStyle
 import com.hinnka.mycamera.raw.RawCfaCorrection
+import com.hinnka.mycamera.raw.DcpManager
+import com.hinnka.mycamera.raw.DcpRole
 import com.hinnka.mycamera.raw.RawAdaptiveExposureMode
+import com.hinnka.mycamera.raw.RawDenoiseDefaults
 import com.hinnka.mycamera.raw.RawMgcTuningSnr
 import com.hinnka.mycamera.raw.RawRenderingEngine
 import com.hinnka.mycamera.raw.RawProfileToneMapMode
@@ -147,8 +152,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         private const val SDR_DETAIL_WORKING_BYTES_PER_PIXEL = 32
         private const val RAW_SIDECAR_DETAIL_WORKING_BYTES_PER_PIXEL = 40
         private const val DNG_HDR_DETAIL_WORKING_BYTES_PER_PIXEL = 64
-        /** 画幅匹配的相对容差，吸收裁切取整与拉直带来的像素误差。 */
-        private const val ASPECT_RATIO_MATCH_TOLERANCE = 0.01f
     }
 
 
@@ -305,14 +308,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private val _editLook = MutableStateFlow(GalleryEditLook())
     internal val editLook = _editLook.asStateFlow()
     private var editLutLoadJob: Job? = null
-
-    var editSyncAdjustmentsToLut by mutableStateOf(false)
+    var editActivePresetId = MutableStateFlow<String?>(null)
         private set
 
     private var editLutRecipeSyncJob: Job? = null
     private val pendingEditLutRecipeSync = mutableMapOf<String, ColorRecipeParams>()
 
-    // 进入编辑时预取的 LUT 配方缓存，让 snapshotEditRecipe 免于阻塞读取。
+    // 进入编辑时预取的 LUT 配方缓存，让 loadEditLutRecipe 免于阻塞读取。
     private val prefetchedLutRecipes = mutableMapOf<String, ColorRecipeParams>()
 
     /** 旧照片只存 LUT 引用时，提前在 IO 线程读取配方供编辑期同步读取。 */
@@ -325,7 +327,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
         prefetchedLutRecipes[id] = params
     }
-    private val editLutRecipeSyncMutex = Mutex()
 
     var editApplyEffectsToVideo = MutableStateFlow(false)
         private set
@@ -372,9 +373,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         private set
 
     private var currentPhotoMetadataId: String? = null
-
-    // 当前照片的平均亮度（调试用）
-    val currentBrightness = SnapshotStateMap<String, Float>()
 
     // 照片刷新密钥，用于强制 UI 重新加载图片
     val photoRefreshKeys = SnapshotStateMap<String, Long>()
@@ -437,6 +435,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         private set
     var editNoiseReduction = MutableStateFlow(0f)
         private set
+    var editRawImagingTuningJson = MutableStateFlow<String?>(null)
+        private set
 
     /** 编辑中 JPG 降噪基底对应的强度：进入编辑时取已保存的值，之后由松手确认，编辑预览只读取这一组。 */
     private val photonDenoiseEditStrengths = java.util.concurrent.ConcurrentHashMap<String, Pair<Float, Float>>()
@@ -468,6 +468,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         private set
     var editRawDcpId = MutableStateFlow<String?>(null)
         private set
+    var editRawCalibrationDcpId = MutableStateFlow<String?>(null)
+        private set
     var editRawEmbeddedDngProfileId = MutableStateFlow<String?>(null)
         private set
     var editRawHncsProfileId = MutableStateFlow<String?>(HncsProfileManager.DEFAULT_PROFILE_ID)
@@ -478,7 +480,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         private set
     var editRawBaselineLutId = MutableStateFlow<String?>(null)
         private set
-    var editRawRenderingEngine = MutableStateFlow(RawRenderingEngine.AdobeCurve)
+    var editRawRenderingEngine = MutableStateFlow(RawRenderingEngine.Standard)
         private set
     var editRawToneMappingParameters = MutableStateFlow(RawToneMappingParameters.DEFAULT)
         private set
@@ -1592,6 +1594,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             editSharpening.value = m.sharpening ?: 0f
             editNoiseReduction.value = DenoiseStrength.clamp(m.noiseReduction)
             editChromaNoiseReduction.value = DenoiseStrength.clamp(m.chromaNoiseReduction)
+            editRawImagingTuningJson.value = RawMgcTuningSnr.read(m.customProperties)?.imagingTuningJson
             photo?.let {
                 photonDenoiseEditStrengths[it.id] = editNoiseReduction.value to editChromaNoiseReduction.value
             }
@@ -1607,6 +1610,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             editRawCustomWhiteLevel.value = m.rawCustomWhiteLevel ?: 0f
             editRawCfaCorrectionMode.value = m.rawCfaCorrectionMode ?: RawCfaCorrection.MODE_DEFAULT
             editRawDcpId.value = m.rawDcpId
+            editRawCalibrationDcpId.value = m.rawCalibrationDcpId
             editRawEmbeddedDngProfileId.value = m.rawEmbeddedDngProfileId
             editRawHncsProfileId.value = HncsProfileManager.DEFAULT_PROFILE_ID
             editRawHncsRenderIntent.value = HncsRenderIntent.Standard
@@ -1626,6 +1630,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             restoreCropEditState(photo, m)
 
         } ?: run {
+            editRawImagingTuningJson.value = null
             editRotationDegrees.value = 0
             editStraightenDegrees.value = 0f
             editMirrorHorizontal.value = false
@@ -2291,7 +2296,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     private fun startEditMode(targetPhoto: MediaData) {
         isEditing = true
-        editSyncAdjustmentsToLut = false
+        editActivePresetId.value = null
         publishEditLook(restoreEditLook(currentMediaMetadata), targetPhoto.isVideo)
         val defaultSharpening = if (isRawMedia(targetPhoto) && currentMediaMetadata?.hasAiDenoisedBase != true) {
             RawSharpeningDefaults.DEFAULT_STRENGTH
@@ -2306,6 +2311,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             
             if (!targetPhoto.isVideo) {
                 editRawDcpId.value = metadata.rawDcpId
+                editRawCalibrationDcpId.value = metadata.rawCalibrationDcpId
                 editRawEmbeddedDngProfileId.value = metadata.rawEmbeddedDngProfileId
                 editRawHncsProfileId.value = HncsProfileManager.DEFAULT_PROFILE_ID
                 editRawHncsRenderIntent.value = HncsRenderIntent.Standard
@@ -2373,12 +2379,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 editRawCfaCorrectionMode.value = RawCfaCorrection.MODE_DEFAULT
                 editRawDROMode.value = "OFF"
                 editRawDcpId.value = null
+                editRawCalibrationDcpId.value = null
                 editRawEmbeddedDngProfileId.value = null
                 editRawHncsProfileId.value = HncsProfileManager.DEFAULT_PROFILE_ID
                 editRawHncsRenderIntent.value = HncsRenderIntent.Standard
                 editRawHncsFilmCurveMode.value = HncsFilmCurveMode.Standard
                 editRawBaselineLutId.value = null
-                editRawRenderingEngine.value = RawRenderingEngine.AdobeCurve
+                editRawRenderingEngine.value = RawRenderingEngine.Standard
                 editRawToneMappingParameters.value = RawToneMappingParameters.DEFAULT
                 editRawSpectralFilmStock.value = "kodak_portra_400"
                 editRawSpectralFilmPrint.value = "kodak_portra_endura"
@@ -2500,7 +2507,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         canceledBokehJob?.cancel()
         _isBokehProcessing.value = false
         viewModelScope.launch {
-            flushPendingEditLutRecipeSync()
             canceledBokehJob?.join()
             if (editingPhotoId != null && !isEditing) {
                 withContext(Dispatchers.IO) {
@@ -2512,7 +2518,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         editVideoSourceProfile = null
         editVideoProfileDetected = false
         editVideoProfileOverride = null
-        editSyncAdjustmentsToLut = false
+        editActivePresetId.value = null
         editLutLoadJob?.cancel()
         _editLook.value = GalleryEditLook()
         editFrameId.value = null
@@ -2535,12 +2541,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         editRawCfaCorrectionMode.value = RawCfaCorrection.MODE_DEFAULT
         editRawDROMode.value = "OFF"
         editRawDcpId.value = null
+        editRawCalibrationDcpId.value = null
         editRawEmbeddedDngProfileId.value = null
         editRawHncsProfileId.value = HncsProfileManager.DEFAULT_PROFILE_ID
         editRawHncsRenderIntent.value = HncsRenderIntent.Standard
         editRawHncsFilmCurveMode.value = HncsFilmCurveMode.Standard
         editRawBaselineLutId.value = null
-        editRawRenderingEngine.value = RawRenderingEngine.AdobeCurve
+        editRawRenderingEngine.value = RawRenderingEngine.Standard
         editRawToneMappingParameters.value = RawToneMappingParameters.DEFAULT
         editRawSpectralFilmStock.value = null
         editRawSpectralFilmPrint.value = null
@@ -2548,9 +2555,21 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         editRawFotufilmDocument.value = null
     }
 
-    fun setSyncAdjustmentsToLut(enabled: Boolean) {
-        val lutId = editLook.value.lutId
-        editSyncAdjustmentsToLut = enabled && lutId != null && !PhotoColorMatch.isId(lutId)
+    suspend fun loadLutRecipe(lutId: String): ColorRecipeParams =
+        withContext(Dispatchers.IO) {
+            contentRepository.lutManager.loadColorRecipeParams(lutId)
+        }
+
+    fun applyEditedLutRecipe(
+        lutId: String,
+        previousParams: ColorRecipeParams,
+        updatedParams: ColorRecipeParams
+    ) {
+        val look = editLook.value
+        if (look.lutId != lutId) return
+        val changedFields = updatedParams.changedRecipeFields(previousParams)
+        if (changedFields.isEmpty()) return
+        _editLook.value = look.withLutRecipeUpdate(updatedParams, changedFields)
     }
 
     private fun loadEditLutRecipe(lutId: String?): ColorRecipeParams =
@@ -2601,40 +2620,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         if (changedFields.isEmpty()) return
         val look = editLook.value
         val recipe = look.recipe.copyRecipeFields(params, changedFields)
-        val lutId = look.lutId
-        if (!editSyncAdjustmentsToLut || lutId == null) {
-            _editLook.value = look.withPhotoRecipe(recipe, changedFields)
-            return
-        }
-
-        val lutRecipe = loadEditLutRecipe(lutId).copyRecipeFields(recipe, changedFields)
-        _editLook.value = look.withSyncedRecipe(recipe, changedFields)
-        pendingEditLutRecipeSync[lutId] = lutRecipe
-        editLutRecipeSyncJob?.cancel()
-        editLutRecipeSyncJob = viewModelScope.launch {
-            delay(250)
-            editLutRecipeSyncJob = null
-            flushPendingEditLutRecipeSync()
-        }
+        _editLook.value = look.withPhotoRecipe(recipe, changedFields)
     }
 
     fun resetPhotoRecipeParams() {
         _editLook.update { it.resetPhotoRecipe() }
-    }
-
-    private suspend fun flushPendingEditLutRecipeSync() {
-        editLutRecipeSyncJob?.cancel()
-        editLutRecipeSyncJob = null
-        editLutRecipeSyncMutex.withLock {
-            // 按 LUT 保留尚未落盘的调节，快速切换不会覆盖前一个 LUT 的待保存配方。
-            val pending = pendingEditLutRecipeSync.toMap()
-            for ((lutId, params) in pending) {
-                contentRepository.lutManager.saveColorRecipeParams(lutId, params)
-                if (pendingEditLutRecipeSync[lutId] === params) {
-                    pendingEditLutRecipeSync.remove(lutId)
-                }
-            }
-        }
     }
 
     /**
@@ -2720,7 +2710,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         if (lutId != null && isVideo &&
             (editVideoSourceProfile == null || selectableEditLuts.none { it.id == lutId })
         ) return
-        editSyncAdjustmentsToLut = false
         publishEditLook(look.switchLut(lutId, loadEditLutRecipe(lutId)), isVideo)
     }
 
@@ -2813,7 +2802,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 chromaNoiseReduction =
                     editChromaNoiseReduction.value.takeUnless { sourceIsRaw },
                 frameId = editFrameId.value,
-                customProperties = customProperties - VideoColorMetadata.OVERRIDE_KEY,
+                customProperties = RawMgcTuningSnr.stripCaptureProperties(customProperties) -
+                    VideoColorMetadata.OVERRIDE_KEY,
                 computationalAperture = editComputationalAperture.value,
                 computationalBokehStyle = editBokehStyle.value.persistedName,
                 computationalDepthModel = editDepthModel.value.persistedName,
@@ -2832,9 +2822,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     /**
      * 以 [base] 为底，用当前编辑页实际生效的设置生成预设。
      *
-     * 照片携带的 LUT、色彩配方、独立效果与边框总是覆盖底稿；照片裁切后的画幅
-     * 命中内置画幅时一并写入。RAW 开发参数仅在源照片为 RAW 时覆盖，非 RAW
-     * 照片没有这些参数，保留底稿值。
+     * 照片携带的 LUT、色彩配方、独立效果与边框总是覆盖底稿。RAW 开发参数仅在源照片为 RAW
+     * 时覆盖，非 RAW 照片没有这些参数，保留底稿值。
      */
     fun createPresetFromCurrentEdit(base: CameraPreset): CameraPreset {
         val sourcePhoto = getCurrentPhoto()?.let { it.relatedPhoto ?: it }
@@ -2846,7 +2835,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             colorRecipe = effectiveRecipe.withoutIndependentEffects(),
             effects = effectiveRecipe.toEffectParams(),
             frameId = editFrameId.value,
-            aspectRatio = sourcePhoto?.let(::resolveEditedAspectRatio)?.name ?: base.aspectRatio,
         )
         if (!sourceIsRaw) return lookPreset
 
@@ -2854,6 +2842,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         return lookPreset.copy(
             rawDcpId = editRawDcpId.value,
             rawDcpIdsByLens = emptyMap(),
+            rawCalibrationDcpId = editRawCalibrationDcpId.value,
+            rawCalibrationDcpIdsByLens = emptyMap(),
             rawHncsProfileId = editRawHncsProfileId.value,
             rawHncsRenderIntent = editRawHncsRenderIntent.value.assetValue,
             rawHncsFilmCurveMode = editRawHncsFilmCurveMode.value.persistedValue,
@@ -2866,7 +2856,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             rawShadowsAdjustment = editRawShadowsAdjustment.value,
             rawBlackPointCorrection = editRawBlackPointCorrection.value,
             rawWhitePointCorrection = editRawWhitePointCorrection.value,
-            rawOppoMasterToneMap = toneMapping.useOppoMasterToneMap,
+            rawFilmToneMap = toneMapping.useFilmToneMap,
             rawLumixPhotoStyle = toneMapping.lumixPhotoStyle.assetName,
             rawCanonPictureStyle = toneMapping.canonPictureStyle.persistedValue,
             rawCanonExposureCompensationEv = toneMapping.canonExposureCompensationEv,
@@ -2874,6 +2864,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             rawHncsColorMatchingEnabled = toneMapping.hncsColorMatchingEnabled,
             rawCanonUseR5ColorMatrix = toneMapping.canonUseR5ColorMatrix,
             rawLeicaUseM9ColorMatrix = toneMapping.leicaUseM9ColorMatrix,
+            rawOppoMasterVignetteEnabled = toneMapping.oppoMasterVignetteEnabled,
             rawAgxBlackRelativeExposure = toneMapping.agxBlackRelativeExposure,
             rawAgxWhiteRelativeExposure = toneMapping.agxWhiteRelativeExposure,
             rawAgxToe = toneMapping.agxToe,
@@ -2883,33 +2874,196 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             rawSpectralFilmStock = editRawSpectralFilmStock.value,
             rawSpectralFilmPrint = editRawSpectralFilmPrint.value,
             rawFotufilmDocument = FotufilmDocumentStorage.encode(editRawFotufilmDocument.value),
-            rawDROMode = editRawDROMode.value,
             rawBaselineLutId = editRawBaselineLutId.value,
         )
     }
 
-    /** 按旋转、拉直与裁切后的成片长短边比匹配内置画幅，与方向无关；不命中时返回 null。 */
-    private fun resolveEditedAspectRatio(photo: MediaData): AspectRatio? {
-        val metadata = photo.metadata
-        val baseWidth = metadata?.width?.takeIf { it > 0 } ?: photo.width
-        val baseHeight = metadata?.height?.takeIf { it > 0 } ?: photo.height
-        val (editedWidth, editedHeight) = PostEditGeometry.editedDimensions(
-            baseWidth,
-            baseHeight,
-            editRotationDegrees.value,
-            editStraightenDegrees.value
-        )
-        if (editedWidth <= 0 || editedHeight <= 0) return null
-        val crop = editCropRect.value
-        val width = editedWidth * (crop?.width() ?: 1f)
-        val height = editedHeight * (crop?.height() ?: 1f)
-        if (width <= 0f || height <= 0f) return null
-        val ratio = maxOf(width, height) / minOf(width, height)
-        return AspectRatio.entries.firstOrNull { candidate ->
-            val candidateRatio = maxOf(candidate.widthRatio, candidate.heightRatio).toFloat() /
-                minOf(candidate.widthRatio, candidate.heightRatio)
-            kotlin.math.abs(ratio - candidateRatio) / candidateRatio < ASPECT_RATIO_MATCH_TOLERANCE
+    fun loadPresetPreviewThumbnail(photo: MediaData): Bitmap? {
+        val context = getApplication<Application>()
+        if (photo.isVideo) return loadThumbnail(photo)
+        val sourcePhoto = photo.relatedPhoto ?: photo
+        return try {
+            GalleryManager.loadOriginalBitmap(
+                context = context,
+                photoId = sourcePhoto.id,
+                maxEdge = 320,
+                preserveHdr = false,
+            ) ?: GalleryManager.loadBitmap(
+                context = context,
+                uri = sourcePhoto.uri,
+                maxEdge = 320,
+                preserveHdr = false,
+            ) ?: loadThumbnail(photo)
+        } catch (e: Exception) {
+            PLog.w(TAG, "Failed to load clean preset preview thumbnail for ${photo.id}", e)
+            loadThumbnail(photo)
         }
+    }
+
+    fun applyPresetToCurrentEdit(
+        preset: CameraPreset,
+        photo: MediaData,
+        onRawDevelopChanged: () -> Unit = {},
+    ) {
+        val sourcePhoto = photo.relatedPhoto ?: photo
+        val isVideo = photo.isVideo
+        val sourceIsRaw = !isVideo && isRawMedia(sourcePhoto)
+        if (!preset.isAvailableInMode(sourceIsRaw)) return
+
+        val lutId = CameraPreset.normalizeLutId(preset.lutId)
+        if (isVideo && lutId != null &&
+            (editVideoSourceProfile == null || selectableEditLuts.none { it.id == lutId })
+        ) {
+            return
+        }
+
+        val presetRecipe = preset.effects.applyTo(preset.colorRecipe).deepCopy()
+        editActivePresetId.value = preset.id
+        publishEditLook(GalleryEditLook.fromPreset(lutId, presetRecipe), loadConfig = isVideo)
+
+        if (!isVideo) {
+            editFrameId.value = preset.frameId
+        }
+
+        if (!sourceIsRaw) return
+
+        val targetEngine = RawRenderingEngine.fromPersistedName(preset.rawRenderingEngine)
+        val targetDcpId = preset.rawDcpId
+        val targetCalibrationDcpId = preset.rawCalibrationDcpIdForLens(
+            currentMediaMetadata?.cameraId ?: sourcePhoto.metadata?.cameraId
+        )
+        val targetHncsFilmCurveMode = HncsFilmCurveMode.fromPersistedValue(preset.rawHncsFilmCurveMode)
+        val targetSharpening = RawSharpeningDefaults.normalize(preset.rawMaxSharpening)
+        val targetNoiseReduction = RawDenoiseDefaults.normalize(preset.rawMaxNoiseReduction)
+        val targetChromaNoiseReduction = RawDenoiseDefaults.normalize(preset.rawMaxChromaNoiseReduction)
+        val targetExposure = preset.rawExposureCompensation
+        val targetHighlights = preset.rawHighlightsAdjustment
+        val targetShadows = preset.rawShadowsAdjustment
+        val targetBlacks = preset.rawBlackPointCorrection
+        val targetWhites = preset.rawWhitePointCorrection
+        val targetToneMapping = editRawToneMappingParameters.value
+            .withEngineToneCurveFrom(preset.rawEngineToneCurve())
+            .copy(
+                useFilmToneMap = preset.rawFilmToneMap,
+                lumixPhotoStyle = LumixPhotoStyle.fromPersistedValue(preset.rawLumixPhotoStyle),
+                canonPictureStyle = CanonPictureStyle.fromPersistedValue(preset.rawCanonPictureStyle),
+                canonExposureCompensationEv = preset.rawCanonExposureCompensationEv,
+                lumixColorMatchingEnabled = preset.rawLumixColorMatchingEnabled,
+                hncsColorMatchingEnabled = preset.rawHncsColorMatchingEnabled,
+                canonUseR5ColorMatrix = preset.rawCanonUseR5ColorMatrix,
+                leicaUseM9ColorMatrix = preset.rawLeicaUseM9ColorMatrix,
+                oppoMasterVignetteEnabled = preset.rawOppoMasterVignetteEnabled,
+            )
+            .normalized()
+        val targetSpectralFilmStock = preset.rawSpectralFilmStock ?: "kodak_portra_400"
+        val targetSpectralFilmPrint = preset.rawSpectralFilmPrint ?: "kodak_portra_endura"
+        val targetFotufilmDocument = FotufilmDocumentStorage.decode(
+            preset.rawFotufilmDocument,
+            "preset ${preset.id}"
+        ) ?: if (targetEngine.isFotufilm) {
+            FotufilmDocumentStorage.defaultDocument()
+        } else {
+            null
+        }
+        val targetBaselineLutId = CameraPreset.normalizeLutId(preset.rawBaselineLutId)
+
+        val rawDevelopChanged =
+            editRawRenderingEngine.value != targetEngine ||
+                editRawDcpId.value != targetDcpId ||
+                editRawCalibrationDcpId.value != targetCalibrationDcpId ||
+                editRawHncsFilmCurveMode.value != targetHncsFilmCurveMode ||
+                editSharpening.value != targetSharpening ||
+                editNoiseReduction.value != targetNoiseReduction ||
+                editChromaNoiseReduction.value != targetChromaNoiseReduction ||
+                editRawExposureCompensation.value != targetExposure ||
+                editRawHighlightsAdjustment.value != targetHighlights ||
+                editRawShadowsAdjustment.value != targetShadows ||
+                editRawBlackPointCorrection.value != targetBlacks ||
+                editRawWhitePointCorrection.value != targetWhites ||
+                editRawToneMappingParameters.value.normalized() != targetToneMapping ||
+                editRawSpectralFilmStock.value != targetSpectralFilmStock ||
+                editRawSpectralFilmPrint.value != targetSpectralFilmPrint ||
+                editRawFotufilmDocument.value != targetFotufilmDocument
+        val baselineChanged = editRawBaselineLutId.value != targetBaselineLutId
+
+        editRawRenderingEngine.value = targetEngine
+        editRawDcpId.value = targetDcpId
+        editRawCalibrationDcpId.value = targetCalibrationDcpId
+        editRawHncsProfileId.value = HncsProfileManager.DEFAULT_PROFILE_ID
+        editRawHncsRenderIntent.value = HncsRenderIntent.Standard
+        editRawHncsFilmCurveMode.value = targetHncsFilmCurveMode
+        editSharpening.value = targetSharpening
+        editNoiseReduction.value = targetNoiseReduction
+        editChromaNoiseReduction.value = targetChromaNoiseReduction
+        editRawExposureCompensation.value = targetExposure
+        editRawHighlightsAdjustment.value = targetHighlights
+        editRawShadowsAdjustment.value = targetShadows
+        editRawBlackPointCorrection.value = targetBlacks
+        editRawWhitePointCorrection.value = targetWhites
+        editRawToneMappingParameters.value = targetToneMapping
+        editRawSpectralFilmStock.value = targetSpectralFilmStock
+        editRawSpectralFilmPrint.value = targetSpectralFilmPrint
+        editRawFotufilmDocument.value = targetFotufilmDocument
+        editRawBaselineLutId.value = targetBaselineLutId
+
+        if (rawDevelopChanged) {
+            persistCurrentRawEditMetadata(sourcePhoto) { success ->
+                if (success) onRawDevelopChanged()
+            }
+        } else if (baselineChanged) {
+            persistCurrentRawEditMetadata(sourcePhoto)
+        }
+    }
+
+    fun matchesCurrentEditPreset(
+        preset: CameraPreset,
+        isRaw: Boolean,
+        isVideo: Boolean,
+        lensId: String?,
+    ): Boolean {
+        if (!preset.isAvailableInMode(isRaw)) return false
+        val look = editLook.value
+        val presetLutId = CameraPreset.normalizeLutId(preset.lutId)
+        if (CameraPreset.normalizeLutId(look.lutId) != presetLutId) return false
+        if (!look.recipe.withoutIndependentEffects().isSameAs(preset.colorRecipe.withoutIndependentEffects())) {
+            return false
+        }
+        if (look.recipe.toEffectParams() != preset.effects) return false
+        if (!isVideo && editFrameId.value != preset.frameId) return false
+        if (!isRaw) return true
+
+        val targetEngine = RawRenderingEngine.fromPersistedName(preset.rawRenderingEngine)
+        val tone = editRawToneMappingParameters.value
+        val targetFotufilmDocument = FotufilmDocumentStorage.decode(
+            preset.rawFotufilmDocument,
+            "preset ${preset.id}"
+        ) ?: if (targetEngine.isFotufilm) FotufilmDocumentStorage.defaultDocument() else null
+        return editRawRenderingEngine.value == targetEngine &&
+            editRawDcpId.value == preset.rawDcpId &&
+            editRawCalibrationDcpId.value == preset.rawCalibrationDcpIdForLens(lensId) &&
+            editRawHncsFilmCurveMode.value == HncsFilmCurveMode.fromPersistedValue(preset.rawHncsFilmCurveMode) &&
+            RawSharpeningDefaults.normalize(editSharpening.value) == RawSharpeningDefaults.normalize(preset.rawMaxSharpening) &&
+            RawDenoiseDefaults.normalize(editNoiseReduction.value) == RawDenoiseDefaults.normalize(preset.rawMaxNoiseReduction) &&
+            RawDenoiseDefaults.normalize(editChromaNoiseReduction.value) == RawDenoiseDefaults.normalize(preset.rawMaxChromaNoiseReduction) &&
+            editRawExposureCompensation.value == preset.rawExposureCompensation &&
+            editRawHighlightsAdjustment.value == preset.rawHighlightsAdjustment &&
+            editRawShadowsAdjustment.value == preset.rawShadowsAdjustment &&
+            editRawBlackPointCorrection.value == preset.rawBlackPointCorrection &&
+            editRawWhitePointCorrection.value == preset.rawWhitePointCorrection &&
+            tone.useFilmToneMap == preset.rawFilmToneMap &&
+            tone.lumixPhotoStyle == LumixPhotoStyle.fromPersistedValue(preset.rawLumixPhotoStyle) &&
+            tone.canonPictureStyle == CanonPictureStyle.fromPersistedValue(preset.rawCanonPictureStyle) &&
+            tone.canonExposureCompensationEv == preset.rawCanonExposureCompensationEv &&
+            tone.lumixColorMatchingEnabled == preset.rawLumixColorMatchingEnabled &&
+            tone.hncsColorMatchingEnabled == preset.rawHncsColorMatchingEnabled &&
+            tone.canonUseR5ColorMatrix == preset.rawCanonUseR5ColorMatrix &&
+            tone.leicaUseM9ColorMatrix == preset.rawLeicaUseM9ColorMatrix &&
+            tone.oppoMasterVignetteEnabled == preset.rawOppoMasterVignetteEnabled &&
+            tone.engineToneCurve() == preset.rawEngineToneCurve() &&
+            (editRawSpectralFilmStock.value ?: "kodak_portra_400") == (preset.rawSpectralFilmStock ?: "kodak_portra_400") &&
+            (editRawSpectralFilmPrint.value ?: "kodak_portra_endura") == (preset.rawSpectralFilmPrint ?: "kodak_portra_endura") &&
+            editRawFotufilmDocument.value == targetFotufilmDocument &&
+            CameraPreset.normalizeLutId(editRawBaselineLutId.value) == CameraPreset.normalizeLutId(preset.rawBaselineLutId)
     }
 
     /**
@@ -3002,11 +3156,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val settings = copied.metadata
         val canPasteBokeh = canPasteBokehSettings(settings)
 
-        viewModelScope.launch {
-            flushPendingEditLutRecipeSync()
-        }
-        editSyncAdjustmentsToLut = false
-
         publishEditLook(restoreEditLook(settings), getCurrentPhoto()?.isVideo == true)
         editFrameId.value = settings.frameId
         val targetIsRaw = getCurrentPhoto()?.let(::isRawMedia) == true
@@ -3081,6 +3230,14 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         editChromaNoiseReduction.value = DenoiseStrength.clamp(value)
     }
 
+    /**
+     * 更新当前 RAW 照片的 imaging tuning 快照（用于亮度降噪分层曲线细节调整）。
+     */
+    fun setRawImagingTuningJson(json: String?) {
+        if (hasAppliedAiDenoise() && !requireEditPurchase()) return
+        editRawImagingTuningJson.value = json?.takeIf(String::isNotBlank)
+    }
+
     private suspend fun loadRawBaselineRecipeParams(lutId: String?): ColorRecipeParams? {
         return lutId?.let {
             contentRepository.lutManager.loadColorRecipeParams(
@@ -3097,6 +3254,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val sharpening = editSharpening.value
         val noiseReduction = editNoiseReduction.value
         val chromaNoiseReduction = editChromaNoiseReduction.value
+        val rawImagingTuningJson = editRawImagingTuningJson.value
         val exposure = editRawExposureCompensation.value
         val highlights = editRawHighlightsAdjustment.value
         val shadows = editRawShadowsAdjustment.value
@@ -3110,6 +3268,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val customWhiteLevel = editRawCustomWhiteLevel.value
         val cfaCorrectionMode = editRawCfaCorrectionMode.value
         val dcpId = editRawDcpId.value
+        val calibrationDcpId = editRawCalibrationDcpId.value
         val embeddedDngProfileId = editRawEmbeddedDngProfileId.value
         val hncsProfileId = editRawHncsProfileId.value
         val hncsRenderIntent = editRawHncsRenderIntent.value
@@ -3136,6 +3295,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     sharpening = sharpening,
                     noiseReduction = noiseReduction,
                     chromaNoiseReduction = chromaNoiseReduction,
+                    customProperties = RawMgcTuningSnr.writeImagingTuning(
+                        current.customProperties,
+                        rawImagingTuningJson,
+                    ),
                     rawExposureCompensation = exposure,
                     rawAutoExposure = false,
                     rawHighlightsAdjustment = highlights,
@@ -3150,6 +3313,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     rawCfaCorrectionMode = cfaCorrectionMode,
                     droMode = droMode,
                     rawDcpId = dcpId,
+                    rawCalibrationDcpId = calibrationDcpId,
                     rawEmbeddedDngProfileId = embeddedDngProfileId,
                     rawHncsProfileId = hncsProfileId,
                     rawHncsRenderIntent = hncsRenderIntent,
@@ -3206,7 +3370,20 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
-    fun selectRawAdaptiveExposureModeForEdit(mode: RawAdaptiveExposureMode) {
+    fun selectRawAdaptiveExposureModeForEdit(
+        mode: RawAdaptiveExposureMode,
+        activeEmbeddedHasPgtm: Boolean = false,
+    ) {
+        if (mode != RawAdaptiveExposureMode.OFF &&
+            editRawRenderingEngine.value == RawRenderingEngine.Standard &&
+            editRawDcpId.value == null &&
+            activeEmbeddedHasPgtm
+        ) {
+            // Profile PGTM and DRO are distinct local tone stages; enabling DRO switches away
+            // from an embedded PGTM profile to Standard so DRO can run cleanly without double LTM.
+            editRawDcpId.value = DcpManager.DEFAULT_PROFILE_ID
+            editRawEmbeddedDngProfileId.value = null
+        }
         editRawToneMappingParameters.value = editRawToneMappingParameters.value
             .withAdaptiveExposureMode(mode)
     }
@@ -3214,6 +3391,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     /** Selects one embedded DNG profile; the caller commits the combined edit state. */
     fun selectRawEmbeddedDngProfileForEdit(profileId: String, hasProfileGainTableMap: Boolean) {
         editRawDcpId.value = null
+        editRawCalibrationDcpId.value = null
         editRawEmbeddedDngProfileId.value = profileId
         var updatedToneMapping = editRawToneMappingParameters.value
             .withProfileToneMapMode(RawProfileToneMapMode.Profile)
@@ -3303,6 +3481,15 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         persistRawEditMetadata(mediaData, onComplete)
     }
 
+    fun saveRawCalibrationDcpSelection(
+        mediaData: MediaData,
+        calibrationDcpId: String?,
+        onComplete: ((Boolean) -> Unit)? = null,
+    ) {
+        editRawCalibrationDcpId.value = calibrationDcpId
+        persistRawEditMetadata(mediaData, onComplete)
+    }
+
     fun saveRawHncsFilmCurveMode(
         mediaData: MediaData,
         mode: HncsFilmCurveMode,
@@ -3370,22 +3557,26 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         persistRawEditMetadata(mediaData, onComplete)
     }
 
-    suspend fun importRawDcp(uri: Uri): DcpInfo? {
+    suspend fun importRawDcp(uri: Uri, targetRole: DcpRole = DcpRole.PROFILE): DcpInfo? {
         val importedId = withContext(Dispatchers.IO) {
-            contentRepository.getCustomImportManager().importDcp(uri)
+            contentRepository.getCustomImportManager().importDcp(uri, targetRole = targetRole)
         } ?: return null
         contentRepository.refreshCustomContent()
         return contentRepository.getAvailableDcps().firstOrNull { it.id == importedId }?.also {
-            editRawDcpId.value = it.id
-            editRawEmbeddedDngProfileId.value = null
+            if (targetRole == DcpRole.CAMERA_CALIBRATION) {
+                editRawCalibrationDcpId.value = it.id
+            } else {
+                editRawDcpId.value = it.id
+                editRawEmbeddedDngProfileId.value = null
+            }
         }
     }
 
-    suspend fun importRawDcps(uris: List<Uri>): List<DcpInfo> {
+    suspend fun importRawDcps(uris: List<Uri>, targetRole: DcpRole = DcpRole.PROFILE): List<DcpInfo> {
         if (uris.isEmpty()) return emptyList()
         val importedIds = withContext(Dispatchers.IO) {
             uris.mapNotNull { uri ->
-                contentRepository.getCustomImportManager().importDcp(uri)
+                contentRepository.getCustomImportManager().importDcp(uri, targetRole = targetRole)
             }
         }
         if (importedIds.isEmpty()) return emptyList()
@@ -3394,8 +3585,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val dcpById = contentRepository.getAvailableDcps().associateBy { it.id }
         val importedDcps = importedIds.mapNotNull { dcpById[it] }
         importedDcps.lastOrNull()?.let {
-            editRawDcpId.value = it.id
-            editRawEmbeddedDngProfileId.value = null
+            if (targetRole == DcpRole.CAMERA_CALIBRATION) {
+                editRawCalibrationDcpId.value = it.id
+            } else {
+                editRawDcpId.value = it.id
+                editRawEmbeddedDngProfileId.value = null
+            }
         }
         return importedDcps
     }
@@ -3406,8 +3601,16 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 contentRepository.getCustomImportManager().deleteCustomDcp(dcpId)
             }
             if (success) {
+                var needsPersist = false
                 if (editRawDcpId.value == dcpId) {
                     editRawDcpId.value = null
+                    needsPersist = true
+                }
+                if (editRawCalibrationDcpId.value == dcpId) {
+                    editRawCalibrationDcpId.value = null
+                    needsPersist = true
+                }
+                if (needsPersist) {
                     persistRawEditMetadata(mediaData)
                 }
                 contentRepository.refreshCustomContent()
@@ -3843,11 +4046,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         return GalleryManager.awaitInternalPhotoReady(context, photo.id)
     }
 
-    fun getInternalPhotoSize(photoId: String): Long {
-        val context = getApplication<Application>()
-        return GalleryManager.getOriginalImageFile(context, photoId)?.length() ?: 0L
-    }
-
     private fun invalidateGridThumbnailCache(photoId: String) {
         val snapshot = gridThumbnailCache.snapshot()
         snapshot.keys.filter { it.startsWith("${photoId}_") }.forEach {
@@ -3912,6 +4110,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         rawCustomWhiteLevel = editRawCustomWhiteLevel.value,
                         rawCfaCorrectionMode = editRawCfaCorrectionMode.value,
                         rawDcpId = editRawDcpId.value,
+                        rawCalibrationDcpId = editRawCalibrationDcpId.value,
                         rawEmbeddedDngProfileId = editRawEmbeddedDngProfileId.value,
                         rawHncsProfileId = editRawHncsProfileId.value,
                         rawHncsRenderIntent = editRawHncsRenderIntent.value,
@@ -4055,7 +4254,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     )
                     // 仅全分辨率路径写入渲染结果缓存，避免高频滑块中间帧冲爆 LRU
                     if (maxEdge >= FULL_QUALITY_PREVIEW_MAX_EDGE) {
-                        currentBrightness[photo.id] = estimateAverageBrightness(result)
                         previewBitmapCache.put(previewCacheKey, result)
                     }
 
@@ -4553,7 +4751,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         isSavingEditMetadata = true
         viewModelScope.launch {
             try {
-                flushPendingEditLutRecipeSync()
                 bokehJob?.join()
                 val context = getApplication<Application>()
                 val wasSystemPhoto = selectedTab == GalleryTab.SYSTEM
@@ -4640,6 +4837,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         rawCustomWhiteLevel = editRawCustomWhiteLevel.value,
                         rawCfaCorrectionMode = editRawCfaCorrectionMode.value,
                         rawDcpId = editRawDcpId.value,
+                        rawCalibrationDcpId = editRawCalibrationDcpId.value,
                         rawEmbeddedDngProfileId = editRawEmbeddedDngProfileId.value,
                         rawHncsProfileId = editRawHncsProfileId.value,
                         rawHncsRenderIntent = editRawHncsRenderIntent.value,
@@ -5462,31 +5660,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
      * 获取自定义导入管理器
      */
     fun getCustomImportManager() = contentRepository.getCustomImportManager()
-
-    /**
-     * 估计 Bitmap 的平均亮度（调试用）
-     */
-    private fun estimateAverageBrightness(bitmap: Bitmap): Float {
-        return try {
-            // 缩小尺寸以快速计算
-            val scaledBitmap = bitmap.scale(64, 64, false)
-            val pixels = IntArray(64 * 64)
-            scaledBitmap.getPixels(pixels, 0, 64, 0, 0, 64, 64)
-
-            var totalLuma = 0f
-            for (pixel in pixels) {
-                val r = (pixel shr 16) and 0xFF
-                val g = (pixel shr 8) and 0xFF
-                val b = pixel and 0xFF
-                totalLuma += (0.2126f * r + 0.7152f * g + 0.0722f * b)
-            }
-            scaledBitmap.recycle()
-            totalLuma / (64 * 64) / 255f
-        } catch (e: Exception) {
-            PLog.e(TAG, "Failed to estimate brightness", e)
-            0f
-        }
-    }
 
     fun canToggleManualHdrEnhance(photo: MediaData): Boolean {
         if (photo.isVideo) return false

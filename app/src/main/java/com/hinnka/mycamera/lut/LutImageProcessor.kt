@@ -13,6 +13,8 @@ import android.opengl.GLES30
 import android.opengl.GLES31
 import androidx.core.graphics.createBitmap
 import com.hinnka.mycamera.gallery.PostEditGeometry
+import com.hinnka.mycamera.hdr.GpuReferenceGainmapProducer
+import com.hinnka.mycamera.hdr.HdrLutStack
 import com.hinnka.mycamera.model.ColorRecipeParams
 import com.hinnka.mycamera.processor.GlesComputeWorkGroup
 import com.hinnka.mycamera.processor.DenoiseStrength
@@ -53,6 +55,8 @@ data class LivePreviewGeometry(
     val viewportTop: Float = Float.NaN,
     val viewportRight: Float = Float.NaN,
     val viewportBottom: Float = Float.NaN,
+    val viewportWidth: Float = Float.NaN,
+    val viewportHeight: Float = Float.NaN,
 )
 
 private data class RenderedTextureTarget(
@@ -100,6 +104,7 @@ class LutImageProcessor(context: Context? = null) {
     private var lutTextureId = 0
     private var uploadedLutConfig: LutConfig? = null
     private val hdrLutPass = HdrLutRenderPass()
+    internal val rawColorGainmapPrograms = GpuReferenceGainmapProducer.ColorPrograms()
 
     // 编辑页 GPU 实时直出预览专用资源（与离屏导出/缩略图隔离，避免互相覆盖）
     private var liveWindowSurface: EGLSurface = EGL14.EGL_NO_SURFACE
@@ -695,6 +700,9 @@ class LutImageProcessor(context: Context? = null) {
      * @param lutConfig LUT 配置
      * @param colorRecipeParams 色彩配方参数
      */
+    private fun hasVisualAdjustments(params: ColorRecipeParams?): Boolean =
+        params != null && !params.copy(remarks = "").isDefault()
+
     suspend fun applyLut(
         bitmap: Bitmap,
         lutConfig: LutConfig?,
@@ -702,6 +710,9 @@ class LutImageProcessor(context: Context? = null) {
         lutMaskType: Int = 0,
         forDetailTiles: Boolean = false,
     ): Bitmap {
+        if (lutConfig == null && !hasVisualAdjustments(colorRecipeParams)) {
+            return bitmap
+        }
         var rendered: Bitmap? = null
         try {
             return withContext(glDispatcher) {
@@ -800,38 +811,43 @@ class LutImageProcessor(context: Context? = null) {
         creativeLayer: LutRenderLayer?,
         forDetailTiles: Boolean = false,
     ): Bitmap {
-        val hasBaseline = baselineLayer?.lutConfig != null || baselineLayer?.colorRecipeParams != null
-        val hasCreative = creativeLayer?.lutConfig != null || creativeLayer?.colorRecipeParams != null
+        val activeBaseline = baselineLayer?.takeIf {
+            it.lutConfig != null || hasVisualAdjustments(it.colorRecipeParams)
+        }
+        val activeCreative = creativeLayer?.takeIf {
+            it.lutConfig != null || hasVisualAdjustments(it.colorRecipeParams)
+        }
+        if (activeBaseline == null && activeCreative == null) return bitmap
         return when {
-            hasBaseline && hasCreative -> {
+            activeBaseline != null && activeCreative != null -> {
                 val baseBitmap = applyLut(
                     bitmap = bitmap,
-                    lutConfig = baselineLayer.lutConfig,
-                    colorRecipeParams = baselineLayer.colorRecipeParams,
+                    lutConfig = activeBaseline.lutConfig,
+                    colorRecipeParams = activeBaseline.colorRecipeParams,
                     forDetailTiles = forDetailTiles,
                 )
                 var result: Bitmap? = null
                 try {
                     applyLut(
                         bitmap = baseBitmap,
-                        lutConfig = creativeLayer.lutConfig,
-                        colorRecipeParams = creativeLayer.colorRecipeParams,
+                        lutConfig = activeCreative.lutConfig,
+                        colorRecipeParams = activeCreative.colorRecipeParams,
                         forDetailTiles = forDetailTiles,
                     ).also { result = it }
                 } finally {
                     if (forDetailTiles && baseBitmap !== bitmap && baseBitmap !== result) baseBitmap.recycle()
                 }
             }
-            hasBaseline -> applyLut(
+            activeBaseline != null -> applyLut(
                 bitmap = bitmap,
-                lutConfig = baselineLayer.lutConfig,
-                colorRecipeParams = baselineLayer.colorRecipeParams,
+                lutConfig = activeBaseline.lutConfig,
+                colorRecipeParams = activeBaseline.colorRecipeParams,
                 forDetailTiles = forDetailTiles,
             )
             else -> applyLut(
                 bitmap = bitmap,
-                lutConfig = creativeLayer?.lutConfig,
-                colorRecipeParams = creativeLayer?.colorRecipeParams,
+                lutConfig = activeCreative!!.lutConfig,
+                colorRecipeParams = activeCreative.colorRecipeParams,
                 forDetailTiles = forDetailTiles,
             )
         }
@@ -843,8 +859,37 @@ class LutImageProcessor(context: Context? = null) {
         baselineLayer: LutRenderLayer?,
         creativeLayer: LutRenderLayer?,
     ): Bitmap {
-        val layers = listOfNotNull(baselineLayer, creativeLayer).filter { HdrLutRenderPass.hasEffect(it) }
+        val layers = hdrLutLayers(baselineLayer, creativeLayer)
         if (layers.isEmpty()) return bitmap
+        val linearSrgb = ColorSpace.get(ColorSpace.Named.LINEAR_EXTENDED_SRGB)
+        var output: Bitmap? = null
+        try {
+            return withHdrLutStackTexture(bitmap, layers) { texture ->
+                hdrLutPass.read(texture, bitmap.width, bitmap.height, linearSrgb).also { output = it }
+            }
+        } catch (failure: Throwable) {
+            output?.recycle()
+            throw failure
+        }
+    }
+
+    internal fun prepareHdrLutStack(
+        baselineLayer: LutRenderLayer?,
+        creativeLayer: LutRenderLayer?,
+    ): HdrLutStack? {
+        val layers = hdrLutLayers(baselineLayer, creativeLayer)
+        return if (layers.isEmpty()) null else HdrLutStack(this, layers)
+    }
+
+    private fun hdrLutLayers(baselineLayer: LutRenderLayer?, creativeLayer: LutRenderLayer?): List<LutRenderLayer> =
+        listOfNotNull(baselineLayer, creativeLayer).filter { HdrLutRenderPass.hasEffect(it) }
+
+    /** Runs [consume] with a linear extended sRGB texture valid only during the callback. */
+    internal suspend fun <T> withHdrLutStackTexture(
+        bitmap: Bitmap,
+        layers: List<LutRenderLayer>,
+        consume: (Int) -> T,
+    ): T {
         val linearSrgb = ColorSpace.get(ColorSpace.Named.LINEAR_EXTENDED_SRGB)
         require(!bitmap.isRecycled && bitmap.config == Bitmap.Config.RGBA_F16 &&
             bitmap.colorSpace?.id == linearSrgb.id) { "HDR LUT requires linear extended sRGB RGBA_F16" }
@@ -857,7 +902,7 @@ class LutImageProcessor(context: Context? = null) {
             }
             var source = hdrLutPass.upload(bitmap)
             var sourcePeak = 0
-            try {
+            val output = try {
                 sourcePeak = hdrLutPass.reducePeak(source, bitmap.width, bitmap.height)
                 for (layer in layers) {
                     currentCoroutineContext().ensureActive()
@@ -881,14 +926,15 @@ class LutImageProcessor(context: Context? = null) {
                     source = next
                 }
                 currentCoroutineContext().ensureActive()
-                val output = hdrLutPass.compressChroma(source, sourcePeak, bitmap.width, bitmap.height)
-                try {
-                    hdrLutPass.read(output, bitmap.width, bitmap.height, linearSrgb)
-                } finally {
-                    MgcGlesSurfaces.deleteTextures(output)
-                }
+                hdrLutPass.compressChroma(source, sourcePeak, bitmap.width, bitmap.height)
             } finally {
                 MgcGlesSurfaces.deleteTextures(sourcePeak, source)
+            }
+            try {
+                currentCoroutineContext().ensureActive()
+                consume(output)
+            } finally {
+                MgcGlesSurfaces.deleteTextures(output)
             }
         }
     }
@@ -1458,12 +1504,17 @@ class LutImageProcessor(context: Context? = null) {
         if (liveBlitProgram != 0) return true
         val vs = """#version 300 es
 in vec4 aPosition;
-uniform vec2 uQuadCenter;
-uniform vec2 uQuadHalf;
+uniform vec2 uSurfaceSize;
+uniform vec2 uBoundsOrigin;
+uniform vec2 uBoundsSize;
 out vec2 vOutUv;
 void main() {
-    gl_Position = vec4(uQuadCenter + aPosition.xy * uQuadHalf, 0.0, 1.0);
-    vOutUv = vec2((aPosition.x + 1.0) * 0.5, (1.0 - aPosition.y) * 0.5);
+    gl_Position = vec4(aPosition.xy, 0.0, 1.0);
+    vec2 screenPos = vec2(
+        (aPosition.x + 1.0) * 0.5 * uSurfaceSize.x,
+        (1.0 - aPosition.y) * 0.5 * uSurfaceSize.y
+    );
+    vOutUv = (screenPos - uBoundsOrigin) / uBoundsSize;
 }
 """
         val fs = """#version 300 es
@@ -1480,6 +1531,10 @@ uniform vec2 uStraightenCosSin;
 uniform float uMirrorX;
 uniform int uRotStep;
 void main() {
+    if (vOutUv.x < 0.0 || vOutUv.x > 1.0 || vOutUv.y < 0.0 || vOutUv.y > 1.0) {
+        fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
     vec2 expCoord = (uCropOrigin + vOutUv * uCropSize - 0.5) * uExpSize;
     vec2 mirrored = vec2(
         expCoord.x * uStraightenCosSin.x + expCoord.y * uStraightenCosSin.y,
@@ -1516,6 +1571,14 @@ void main() {
         surfaceHeight: Int,
         geometry: LivePreviewGeometry,
     ) {
+        val queriedSize = IntArray(2)
+        val eglW = if (EGL14.eglQuerySurface(eglDisplay, liveWindowSurface, EGL14.EGL_WIDTH, queriedSize, 0) &&
+            queriedSize[0] > 0
+        ) queriedSize[0] else surfaceWidth
+        val eglH = if (EGL14.eglQuerySurface(eglDisplay, liveWindowSurface, EGL14.EGL_HEIGHT, queriedSize, 1) &&
+            queriedSize[1] > 0
+        ) queriedSize[1] else surfaceHeight
+
         val rot = PostEditGeometry.normalizeRotation(geometry.rotationDegrees)
         val rotStep = (rot / 90) % 4
         val (rotW, rotH) = PostEditGeometry.rotatedDimensions(srcWidth, srcHeight, rot)
@@ -1530,7 +1593,9 @@ void main() {
         val cropH = ((cropB - cropT) * expH).coerceAtLeast(1f)
 
         val displayAspect = cropW / cropH
-        val viewAspect = surfaceWidth.toFloat() / surfaceHeight.toFloat().coerceAtLeast(1f)
+        val targetWf = eglW.toFloat().coerceAtLeast(1f)
+        val targetHf = eglH.toFloat().coerceAtLeast(1f)
+        val viewAspect = targetWf / targetHf
         val hasValidBounds = geometry.viewportLeft.isFinite() &&
             geometry.viewportTop.isFinite() &&
             geometry.viewportRight.isFinite() &&
@@ -1540,34 +1605,38 @@ void main() {
         val boundsMatchAspect = if (hasValidBounds) {
             val boundsAspect = (geometry.viewportRight - geometry.viewportLeft) /
                 (geometry.viewportBottom - geometry.viewportTop)
-            kotlin.math.abs(boundsAspect - displayAspect) / displayAspect.coerceAtLeast(0.01f) < 0.03f
+            kotlin.math.abs(boundsAspect - displayAspect) / displayAspect.coerceAtLeast(0.01f) < 0.05f
         } else {
             false
         }
 
-        val quadCenterX: Float
-        val quadCenterY: Float
-        val quadHalfX: Float
-        val quadHalfY: Float
+        val boundsOriginX: Float
+        val boundsOriginY: Float
+        val boundsSizeX: Float
+        val boundsSizeY: Float
         if (boundsMatchAspect) {
-            val ndcLeft = (geometry.viewportLeft / surfaceWidth.toFloat()) * 2f - 1f
-            val ndcRight = (geometry.viewportRight / surfaceWidth.toFloat()) * 2f - 1f
-            val ndcTop = 1f - (geometry.viewportTop / surfaceHeight.toFloat()) * 2f
-            val ndcBottom = 1f - (geometry.viewportBottom / surfaceHeight.toFloat()) * 2f
-            quadCenterX = (ndcLeft + ndcRight) * 0.5f
-            quadCenterY = (ndcBottom + ndcTop) * 0.5f
-            quadHalfX = (ndcRight - ndcLeft) * 0.5f
-            quadHalfY = (ndcTop - ndcBottom) * 0.5f
+            val refW = geometry.viewportWidth.takeIf { it.isFinite() && it > 1f }
+                ?: surfaceWidth.toFloat().coerceAtLeast(1f)
+            val refH = geometry.viewportHeight.takeIf { it.isFinite() && it > 1f }
+                ?: surfaceHeight.toFloat().coerceAtLeast(1f)
+            val scaleX = targetWf / refW
+            val scaleY = targetHf / refH
+            boundsOriginX = geometry.viewportLeft * scaleX
+            boundsOriginY = geometry.viewportTop * scaleY
+            boundsSizeX = ((geometry.viewportRight - geometry.viewportLeft) * scaleX).coerceAtLeast(1f)
+            boundsSizeY = ((geometry.viewportBottom - geometry.viewportTop) * scaleY).coerceAtLeast(1f)
+        } else if (displayAspect > viewAspect) {
+            val fitH = (targetWf / displayAspect).coerceAtLeast(1f)
+            boundsOriginX = 0f
+            boundsOriginY = (targetHf - fitH) * 0.5f
+            boundsSizeX = targetWf
+            boundsSizeY = fitH
         } else {
-            quadCenterX = 0f
-            quadCenterY = 0f
-            if (displayAspect > viewAspect) {
-                quadHalfX = 1f
-                quadHalfY = (viewAspect / displayAspect).coerceIn(0.001f, 1f)
-            } else {
-                quadHalfX = (displayAspect / viewAspect).coerceIn(0.001f, 1f)
-                quadHalfY = 1f
-            }
+            val fitW = (targetHf * displayAspect).coerceAtLeast(1f)
+            boundsOriginX = (targetWf - fitW) * 0.5f
+            boundsOriginY = 0f
+            boundsSizeX = fitW
+            boundsSizeY = targetHf
         }
 
         val rad = Math.toRadians(straighten.toDouble())
@@ -1575,7 +1644,7 @@ void main() {
         val sinS = sin(rad).toFloat()
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        GLES30.glViewport(0, 0, surfaceWidth, surfaceHeight)
+        GLES30.glViewport(0, 0, eglW, eglH)
         GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
@@ -1590,8 +1659,9 @@ void main() {
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(liveBlitProgram, "uTexture"), 0)
-        GLES30.glUniform2f(GLES30.glGetUniformLocation(liveBlitProgram, "uQuadCenter"), quadCenterX, quadCenterY)
-        GLES30.glUniform2f(GLES30.glGetUniformLocation(liveBlitProgram, "uQuadHalf"), quadHalfX, quadHalfY)
+        GLES30.glUniform2f(GLES30.glGetUniformLocation(liveBlitProgram, "uSurfaceSize"), targetWf, targetHf)
+        GLES30.glUniform2f(GLES30.glGetUniformLocation(liveBlitProgram, "uBoundsOrigin"), boundsOriginX, boundsOriginY)
+        GLES30.glUniform2f(GLES30.glGetUniformLocation(liveBlitProgram, "uBoundsSize"), boundsSizeX, boundsSizeY)
         GLES30.glUniform2f(GLES30.glGetUniformLocation(liveBlitProgram, "uCropOrigin"), cropL, cropT)
         GLES30.glUniform2f(GLES30.glGetUniformLocation(liveBlitProgram, "uCropSize"), cropR - cropL, cropB - cropT)
         GLES30.glUniform2f(GLES30.glGetUniformLocation(liveBlitProgram, "uExpSize"), expW.toFloat(), expH.toFloat())
@@ -3147,6 +3217,7 @@ void main() {
         }
         uploadedLutConfig = null
         hdrLutPass.release()
+        rawColorGainmapPrograms.release()
         previewEngine.release()
         if (rawThumbnailOutputProgram != 0) {
             GLES30.glDeleteProgram(rawThumbnailOutputProgram)

@@ -4,15 +4,12 @@ import kotlin.math.roundToInt
 import kotlin.math.ln
 
 object MultiFrameConfig {
-    /**
-     * Controls the post-Spatial MGC luma/chroma pass as one closed stage.
-     * Spatial fusion and Bayer/RGB materialization remain active when disabled.
-     */
-    const val ENABLE_MGC_SPATIAL_DEFAULT_DENOISE = true
+    // Retired Spatial postprocessing is disabled.
+    const val ENABLE_MGC_SPATIAL_DEFAULT_DENOISE = false
 
     const val MIN_DENOISE_FRAME_COUNT = 3
     const val DEFAULT_DENOISE_FRAME_COUNT = 5
-    const val MIN_HDR_PLUS_FRAME_COUNT = 1
+    const val MIN_HDR_PLUS_FRAME_COUNT = 2
     const val MIN_HDR_PLUS_BRACKET_FRAME_COUNT = 2
     const val DEFAULT_HDR_PLUS_FRAME_COUNT = 20
     const val MIN_ULTRA_HIGH_RESOLUTION_FRAME_COUNT = 1

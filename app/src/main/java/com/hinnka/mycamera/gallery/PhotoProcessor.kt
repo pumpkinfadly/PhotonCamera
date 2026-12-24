@@ -34,12 +34,14 @@ import com.hinnka.mycamera.processor.DepthBokehProcessor
 import com.hinnka.mycamera.processor.BokehStyle
 import com.hinnka.mycamera.raw.RawOutputScaling
 import com.hinnka.mycamera.raw.RawDigitalZoomResampling
+import com.hinnka.mycamera.raw.RawDemosaicAlgorithm
 import com.hinnka.mycamera.raw.RawDemosaicProcessor
 import com.hinnka.mycamera.raw.RawHdrRenderResult
 import com.hinnka.mycamera.raw.RawMetadata
 import com.hinnka.mycamera.raw.RawPhotonHdrMetadata
 import com.hinnka.mycamera.raw.RawMgcTuningSnr
 import com.hinnka.mycamera.raw.RawNoiseProfileManager
+import com.hinnka.mycamera.raw.RawRenderingEngine
 import com.hinnka.mycamera.raw.RawSharpeningDefaults
 import com.hinnka.mycamera.utils.BitmapUtils
 import com.hinnka.mycamera.raw.fotufilm.FotufilmDocumentStorage
@@ -450,16 +452,14 @@ class PhotoProcessor(
             val referencePixels = pixels ?: texture?.readPixels() ?: return null
             val reference = referencePixels.toRgbBitmap() ?: return null
             var sdr = sdrBitmap
-            var hdr = reference
             var success = false
             try {
                 sdr = lutImageProcessor.applyLutStack(
                     sdrBitmap, colorCorrection.baselineLayer, colorCorrection.creativeLayer, forDetailTiles,
                 )
-                hdr = lutImageProcessor.applyHdrLutStack(
-                    reference, colorCorrection.baselineLayer, colorCorrection.creativeLayer,
+                val hdrLutStack = lutImageProcessor.prepareHdrLutStack(
+                    colorCorrection.baselineLayer, colorCorrection.creativeLayer,
                 )
-                success = true
                 return GainmapSourceSet(
                     sdrBase = sdr,
                     sourceKind = SourceKind.RAW,
@@ -467,14 +467,18 @@ class PhotoProcessor(
                     rawHdrSidecarTexture = texture,
                     rawHdrSidecarPixels = pixels,
                     hdrColorReference = HdrBuffer(
-                        hdr, HdrBufferEncoding.LINEAR_SRGB,
+                        reference, HdrBufferEncoding.LINEAR_SRGB,
                         requiresExposureMatch = referencePixels.requiresExposureMatch,
+                        lutStack = hdrLutStack,
+                        hasColorLook = hdrLutStack != null ||
+                            metadata.rawRenderingEngine == RawRenderingEngine.OppoMaster,
                     ),
-                )
+                ).also { success = true }
             } finally {
-                if (!success && sdr !== sdrBitmap) sdr.recycle()
-                if (!success || hdr !== reference) reference.recycle()
-                if (!success && hdr !== reference) hdr.recycle()
+                if (!success) {
+                    if (sdr !== sdrBitmap) sdr.recycle()
+                    reference.recycle()
+                }
             }
         }
         val rendered = lutImageProcessor.applyLutStackWithLuminanceGain(
@@ -563,9 +567,13 @@ class PhotoProcessor(
             sdr = replace(sdr, lutImageProcessor.applyLutStack(
                 sdr, colorCorrection.baselineLayer, colorCorrection.creativeLayer, forDetailTiles,
             ))
-            hdr = replace(hdr, lutImageProcessor.applyHdrLutStack(
+            val gradedHdr = lutImageProcessor.applyHdrLutStack(
                 hdr, colorCorrection.baselineLayer, colorCorrection.creativeLayer,
-            ))
+            )
+            val hasColorLook = gradedHdr !== hdr ||
+                metadata.computationalAperture != null ||
+                metadata.rawRenderingEngine == RawRenderingEngine.OppoMaster
+            hdr = replace(hdr, gradedHdr)
             sdr = replace(sdr, applyPostEditGeometry(sdr, metadata, "raw_sdr", recycleIntermediates = true))
             hdr = replace(hdr, applyPostEditGeometry(hdr, metadata, "raw_hdr", recycleIntermediates = true))
             hdr = replace(hdr, alignHdrReferenceSizeToSdr(sdr, hdr, "raw_post_crop"))
@@ -573,7 +581,7 @@ class PhotoProcessor(
                 sdrBase = sdr,
                 sourceKind = SourceKind.RAW,
                 displayHdrSdrRatio = readDisplayHdrSdrRatio(),
-                hdrColorReference = HdrBuffer(hdr, HdrBufferEncoding.LINEAR_SRGB),
+                hdrColorReference = HdrBuffer(hdr, HdrBufferEncoding.LINEAR_SRGB, hasColorLook = hasColorLook),
             )
             result
         } finally {
@@ -924,6 +932,7 @@ class PhotoProcessor(
         denoiseValue = rawNoiseReduction,
         chromaDenoiseValue = rawChromaNoiseReduction,
         rawDcpId = metadata.rawDcpId,
+        rawCalibrationDcpId = metadata.rawCalibrationDcpId,
         rawEmbeddedDngProfileId = metadata.rawEmbeddedDngProfileId,
         rawNoiseProfileId = originalRenderSettings?.rawNoiseProfileId ?: resolveRawNoiseProfileId(metadata),
         rawHncsProfileId = metadata.rawHncsProfileId,
@@ -935,6 +944,7 @@ class PhotoProcessor(
         rawBlackBorderCrop = metadata.rawBlackBorderCrop,
         rawOutputScale = RawOutputScaling.read(metadata.customProperties),
         rawOutputUpscaleMode = metadata.rawOutputUpscaleMode,
+        rawDemosaicAlgorithm = RawDemosaicAlgorithm.readCaptureProperty(metadata.customProperties),
         rawPhysicalOutputSize = RawDigitalZoomResampling.readPhysicalSize(metadata.customProperties),
         spectralFilmStock = metadata.spectralFilmStock,
         spectralFilmPrint = metadata.spectralFilmPrint,
@@ -978,6 +988,7 @@ class PhotoProcessor(
             denoiseValue = noiseReduction,
             chromaDenoiseValue = chromaNoiseReduction,
             rawDcpId = metadata.rawDcpId,
+        rawCalibrationDcpId = metadata.rawCalibrationDcpId,
             rawEmbeddedDngProfileId = metadata.rawEmbeddedDngProfileId,
             rawNoiseProfileId = resolveRawNoiseProfileId(metadata),
             rawHncsProfileId = metadata.rawHncsProfileId,
@@ -990,6 +1001,7 @@ class PhotoProcessor(
             rawBlackBorderCrop = metadata.rawBlackBorderCrop,
             rawOutputScale = RawOutputScaling.read(metadata.customProperties),
             rawOutputUpscaleMode = metadata.rawOutputUpscaleMode,
+            rawDemosaicAlgorithm = RawDemosaicAlgorithm.readCaptureProperty(metadata.customProperties),
             rawPhysicalOutputSize = RawDigitalZoomResampling.readPhysicalSize(metadata.customProperties),
             spectralFilmStock = metadata.spectralFilmStock,
             spectralFilmPrint = metadata.spectralFilmPrint,

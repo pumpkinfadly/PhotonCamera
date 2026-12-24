@@ -13,7 +13,7 @@ enum class RawRenderingEngine(
     val defaultExposureCompensationEv: Float,
     val exposureCompensationDomain: RawExposureCompensationDomain
 ) {
-    AdobeCurve(
+    Standard(
         shaderId = 0,
         workingColorSpace = ColorSpace.ProPhoto,
         defaultExposureCompensationEv = 0f,
@@ -44,6 +44,12 @@ enum class RawRenderingEngine(
         shaderId = 10,
         // Output/adjustment space; M9's matrix/LUT stage consumes WB camera RGB.
         workingColorSpace = ColorSpace.SRGB,
+        defaultExposureCompensationEv = 0f,
+        exposureCompensationDomain = RawExposureCompensationDomain.Linear
+    ),
+    OppoMaster(
+        shaderId = 12,
+        workingColorSpace = ColorSpace.DisplayP3,
         defaultExposureCompensationEv = 0f,
         exposureCompensationDomain = RawExposureCompensationDomain.Linear
     ),
@@ -98,14 +104,18 @@ enum class RawRenderingEngine(
     val isLeica: Boolean
         get() = this == Leica
 
+    val isOppoMaster: Boolean
+        get() = this == OppoMaster
+
     val usesCameraInputDomain: Boolean
         get() = isLumix || isHncs || isCanon || isLeica
 
     companion object {
         fun fromPersistedName(
             value: String?,
-            fallback: RawRenderingEngine = AdobeCurve
+            fallback: RawRenderingEngine = Standard
         ): RawRenderingEngine {
+            if (value.equals("AdobeCurve", ignoreCase = true)) return Standard
             if (value.equals("HncsCcm", ignoreCase = true) ||
                 value.equals("HncsLut", ignoreCase = true)) return Hncs
             return entries.firstOrNull { it.name.equals(value, ignoreCase = true) } ?: fallback

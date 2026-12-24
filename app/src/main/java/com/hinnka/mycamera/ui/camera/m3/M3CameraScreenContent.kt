@@ -77,6 +77,7 @@ import com.hinnka.mycamera.model.CameraPreset
 import com.hinnka.mycamera.model.ColorRecipeParams
 import com.hinnka.mycamera.model.LutSelectorMode
 import com.hinnka.mycamera.raw.DcpInfo
+import com.hinnka.mycamera.raw.DcpRole
 import com.hinnka.mycamera.raw.HncsFilmCurveMode
 import com.hinnka.mycamera.raw.RawRenderingEngine
 import com.hinnka.mycamera.raw.RawToneMappingParameters
@@ -132,7 +133,7 @@ private val M3XpanSideReservedWidth = 58.dp
 internal fun M3CameraLayout(
     state: CameraState,
     viewModel: CameraViewModel,
-    galleryViewModel: GalleryViewModel,
+    galleryViewModel: GalleryViewModel?,
     latestPhoto: MediaData?,
     previewAspectRatio: Float,
     isXpan: Boolean,
@@ -193,7 +194,8 @@ internal fun M3CameraLayout(
     onVideoAudioInputChange: (String) -> Unit,
     onVideoTorchToggle: () -> Unit,
     rawDcpId: String?,
-    rawDcpIdsByLens: Map<String, String?>,
+    rawCalibrationDcpId: String? = null,
+    rawCalibrationDcpIdsByLens: Map<String, String?> = emptyMap(),
     rawDcpLensOptions: List<RawDcpLensOption>,
     rawHncsFilmCurveMode: HncsFilmCurveMode,
     rawRenderingEngine: RawRenderingEngine,
@@ -204,8 +206,8 @@ internal fun M3CameraLayout(
     rawFotufilmDocument: FotufilmDocument?,
     ultraHdrEnabled: Boolean,
     onUltraHdrToggle: (Boolean) -> Unit,
-    onImportRawDcp: () -> Unit,
-    onDeleteRawDcp: (DcpInfo) -> Unit,
+    onImportRawDcp: ((DcpRole) -> Unit)?,
+    onDeleteRawDcp: ((DcpInfo) -> Unit)?,
     onRawToneMappingParametersChange: (RawToneMappingParameters) -> Unit,
     showHistogram: Boolean,
     onHistogramChange: (Boolean) -> Unit,
@@ -366,30 +368,6 @@ internal fun M3CameraLayout(
                                         colors = listOf(
                                             Color.Black.copy(alpha = 0.36f),
                                             Color.Transparent
-                                        )
-                                    )
-                                )
-                        )
-                    }
-                    if (isTallOverlayLayout || parametersFloatOverPreview || zoomFloatsOverPreview) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .height(
-                                    when {
-                                        isTallOverlayLayout && isProShootingMode -> 190.dp
-                                        isTallOverlayLayout -> 148.dp
-                                        isProShootingMode -> 120.dp
-                                        else -> 88.dp
-                                    }
-                                )
-                                .background(
-                                    Brush.verticalGradient(
-                                        colors = listOf(
-                                            Color.Transparent,
-                                            Color.Black.copy(alpha = 0.20f),
-                                            Color.Black.copy(alpha = if (isTallOverlayLayout) 0.46f else 0.34f)
                                         )
                                     )
                                 )
@@ -651,11 +629,11 @@ internal fun M3CameraLayout(
                 AnimatedVisibility(
                     visible = isProShootingMode && showParameterRuler,
                     enter = expandVertically(
-                        animationSpec = M3Motion.defaultSpatial(),
+                        animationSpec = M3Motion.enterVertical(),
                         expandFrom = Alignment.Bottom
                     ) + fadeIn(M3Motion.fastEffects()),
                     exit = shrinkVertically(
-                        animationSpec = M3Motion.defaultSpatial(),
+                        animationSpec = M3Motion.exitVertical(),
                         shrinkTowards = Alignment.Bottom
                     ) + fadeOut(M3Motion.fastEffects())
                 ) {
@@ -834,30 +812,36 @@ internal fun M3CameraLayout(
         )
     }
 
-    // Layer 5: Material 3 Quick Settings Modal Bottom Sheet
-    M3CameraQuickSettingsSheet(
-        visible = activePanel == ActivePanel.SETTINGS,
-        onDismiss = { onActivePanelChange(ActivePanel.NONE) },
+    // Layer 5: Material 3 Quick Settings Top Sheet (recomposition-isolated via @Immutable state + @Stable actions)
+    val quickSettingsUiState = M3QuickSettingsUiState(
         captureMode = state.captureMode,
         aspectRatio = state.aspectRatio,
         topSheetAspectRatios = topSheetAspectRatios,
-        onAspectRatioChange = onAspectRatioChange,
         videoAspectRatio = state.videoConfig.aspectRatio,
-        onVideoAspectRatioChange = onVideoAspectRatioChange,
         videoLogProfile = state.videoConfig.logProfile,
         availableVideoLogProfiles = state.videoCapabilities.availableLogProfiles,
-        onVideoLogProfileChange = { viewModel.setVideoLogProfile(it) },
         videoBitrate = state.videoConfig.bitrate,
-        onVideoBitrateChange = { viewModel.setVideoBitrate(it) },
         videoCodec = videoCodec,
-        onVideoCodecChange = onVideoCodecChange,
         videoAudioInputId = state.videoConfig.audioInputId,
         videoAudioInputOptions = videoAudioInputOptions,
-        onVideoAudioInputChange = onVideoAudioInputChange,
         useRaw = state.isRawCaptureEnabled,
         isRawSupported = state.isRawSupported || state.ultraHighResolutionEnabled,
+        ultraHdrEnabled = ultraHdrEnabled,
+        photoPreviewStabilizationEnabled = state.isPhotoPreviewStabilizationEnabled,
+        photoPreviewStabilizationAvailable = !state.ultraHighResolutionEnabled &&
+            viewModel.realtimeStabilizationCoordinator.isCurrentCameraSupported,
+        showHistogram = showHistogram,
+        showGrid = state.showGrid,
+        gridStyle = state.gridStyle,
+        showLevelIndicator = showLevelIndicator,
+        useJpgMax = useJpgMax,
+        ultraHighResolutionEnabled = state.ultraHighResolutionEnabled,
+        useMultipleExposure = useMultipleExposure,
+    )
+    val quickSettingsRawState = M3QuickSettingsRawState(
         rawDcpId = rawDcpId,
-        rawDcpIdsByLens = rawDcpIdsByLens,
+        rawCalibrationDcpId = rawCalibrationDcpId,
+        rawCalibrationDcpIdsByLens = rawCalibrationDcpIdsByLens,
         rawDcpLensOptions = rawDcpLensOptions,
         availableDcps = viewModel.availableDcps,
         rawHncsFilmCurveMode = rawHncsFilmCurveMode,
@@ -867,54 +851,95 @@ internal fun M3CameraLayout(
         rawSpectralFilmSelection = rawSpectralFilmSelection,
         rawSpectralFilmPrint = rawSpectralFilmPrint,
         rawFotufilmDocument = rawFotufilmDocument,
-        ultraHdrEnabled = ultraHdrEnabled,
-        onUltraHdrToggle = onUltraHdrToggle,
-        photoPreviewStabilizationEnabled = state.isPhotoPreviewStabilizationEnabled,
-        photoPreviewStabilizationAvailable = !state.ultraHighResolutionEnabled &&
-            viewModel.realtimeStabilizationCoordinator.isCurrentCameraSupported,
-        onPhotoPreviewStabilizationChange = viewModel::setPhotoPreviewStabilizationEnabled,
-        onRawDcpChange = { viewModel.setRawDcpId(it) },
-        onRawDcpIdsByLensChange = { viewModel.setRawDcpIdsByLens(it) },
-        onRawHncsFilmCurveModeChange = { viewModel.setRawHncsFilmCurveMode(it) },
-        onImportRawDcp = onImportRawDcp,
-        onDeleteRawDcp = onDeleteRawDcp,
-        onRawColorEngineChange = { viewModel.setRawColorEngine(it) },
-        onRawToneMappingParametersChange = onRawToneMappingParametersChange,
-        onRawSpectralFilmSelectionChange = { viewModel.setRawSpectralFilmSelection(it) },
-        onRawSpectralFilmPrintChange = { viewModel.setRawSpectralFilmPrint(it) },
-        onRawFotufilmDocumentChange = { viewModel.setRawFotufilmDocument(it) },
-        onFilterManageClick = {
+    )
+    val quickSettingsActions = remember(viewModel) {
+        M3QuickSettingsActions(
+            onDismiss = { onActivePanelChange(ActivePanel.NONE) },
+            onAspectRatioChange = onAspectRatioChange,
+            onVideoAspectRatioChange = onVideoAspectRatioChange,
+            onVideoLogProfileChange = { viewModel.setVideoLogProfile(it) },
+            onVideoBitrateChange = { viewModel.setVideoBitrate(it) },
+            onVideoCodecChange = onVideoCodecChange,
+            onVideoAudioInputChange = onVideoAudioInputChange,
+            onUltraHdrToggle = onUltraHdrToggle,
+            onPhotoPreviewStabilizationChange = viewModel::setPhotoPreviewStabilizationEnabled,
+            onRawDcpChange = { viewModel.setRawDcpId(it) },
+            onRawCalibrationDcpChange = { viewModel.setRawCalibrationDcpId(it) },
+            onRawCalibrationDcpIdsByLensChange = { viewModel.setRawCalibrationDcpIdsByLens(it) },
+            onRawHncsFilmCurveModeChange = { viewModel.setRawHncsFilmCurveMode(it) },
+            onImportRawDcp = onImportRawDcp,
+            onDeleteRawDcp = onDeleteRawDcp,
+            onRawColorEngineChange = { viewModel.setRawColorEngine(it) },
+            onRawToneMappingParametersChange = onRawToneMappingParametersChange,
+            onRawSpectralFilmSelectionChange = { viewModel.setRawSpectralFilmSelection(it) },
+            onRawSpectralFilmPrintChange = { viewModel.setRawSpectralFilmPrint(it) },
+            onRawFotufilmDocumentChange = { viewModel.setRawFotufilmDocument(it) },
+            onFilterManageClick = {
+                onActivePanelChange(ActivePanel.NONE)
+                onFilterManagementClick(null)
+            },
+            onFrameManageClick = {
+                onActivePanelChange(ActivePanel.NONE)
+                onFrameManagementClick()
+            },
+            onPresetManageClick = {
+                onActivePanelChange(ActivePanel.NONE)
+                onPresetManagementClick()
+            },
+            onToolboxClick = {
+                onActivePanelChange(ActivePanel.NONE)
+                onToolboxClick()
+            },
+            onHistogramChange = onHistogramChange,
+            onGridStyleChange = onGridStyleChange,
+            onLevelIndicatorChange = onLevelIndicatorChange,
+            onMoreSettingsClick = {
+                onActivePanelChange(ActivePanel.NONE)
+                onMoreSettingsClick()
+            },
+            onJpgMaxToggle = { viewModel.setUseJpgMax(it) },
+            onMultipleExposureToggle = { viewModel.setUseMultipleExposure(it) },
+        )
+    }
+    SideEffect {
+        quickSettingsActions.onDismiss = { onActivePanelChange(ActivePanel.NONE) }
+        quickSettingsActions.onAspectRatioChange = onAspectRatioChange
+        quickSettingsActions.onVideoAspectRatioChange = onVideoAspectRatioChange
+        quickSettingsActions.onVideoCodecChange = onVideoCodecChange
+        quickSettingsActions.onVideoAudioInputChange = onVideoAudioInputChange
+        quickSettingsActions.onUltraHdrToggle = onUltraHdrToggle
+        quickSettingsActions.onImportRawDcp = onImportRawDcp
+        quickSettingsActions.onDeleteRawDcp = onDeleteRawDcp
+        quickSettingsActions.onRawToneMappingParametersChange = onRawToneMappingParametersChange
+        quickSettingsActions.onFilterManageClick = {
             onActivePanelChange(ActivePanel.NONE)
             onFilterManagementClick(null)
-        },
-        onFrameManageClick = {
+        }
+        quickSettingsActions.onFrameManageClick = {
             onActivePanelChange(ActivePanel.NONE)
             onFrameManagementClick()
-        },
-        onPresetManageClick = {
+        }
+        quickSettingsActions.onPresetManageClick = {
             onActivePanelChange(ActivePanel.NONE)
             onPresetManagementClick()
-        },
-        onToolboxClick = {
+        }
+        quickSettingsActions.onToolboxClick = {
             onActivePanelChange(ActivePanel.NONE)
             onToolboxClick()
-        },
-        showHistogram = showHistogram,
-        onHistogramChange = onHistogramChange,
-        showGrid = state.showGrid,
-        gridStyle = state.gridStyle,
-        onGridStyleChange = onGridStyleChange,
-        showLevelIndicator = showLevelIndicator,
-        onLevelIndicatorChange = onLevelIndicatorChange,
-        onMoreSettingsClick = {
+        }
+        quickSettingsActions.onHistogramChange = onHistogramChange
+        quickSettingsActions.onGridStyleChange = onGridStyleChange
+        quickSettingsActions.onLevelIndicatorChange = onLevelIndicatorChange
+        quickSettingsActions.onMoreSettingsClick = {
             onActivePanelChange(ActivePanel.NONE)
             onMoreSettingsClick()
-        },
-        useJpgMax = useJpgMax,
-        ultraHighResolutionEnabled = state.ultraHighResolutionEnabled,
-        onJpgMaxToggle = { viewModel.setUseJpgMax(it) },
-        useMultipleExposure = useMultipleExposure,
-        onMultipleExposureToggle = { viewModel.setUseMultipleExposure(it) }
+        }
+    }
+    M3CameraQuickSettingsSheet(
+        visible = activePanel == ActivePanel.SETTINGS,
+        uiState = quickSettingsUiState,
+        rawState = quickSettingsRawState,
+        actions = quickSettingsActions
     )
 
     // Layer 6: Material 3 LUT Recipe Editor Sheet

@@ -12,6 +12,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.hinnka.mycamera.lut.BaselineColorCorrectionTarget
 import com.hinnka.mycamera.model.ColorRecipeParams
@@ -49,11 +50,15 @@ fun LutEditBottomSheet(
     containerColor: Color = Color.Transparent,
     modifier: Modifier = Modifier,
     backdrop: LiquidGlassBackdrop? = null,
+    onSheetHeightChanged: ((Int) -> Unit)? = null,
+    onScrubbingChange: ((Boolean) -> Unit)? = null,
 ) {
     val lutEditViewModel: LutEditViewModel = viewModel()
     val coroutineScope = rememberCoroutineScope()
+    val currentOnScrubbingChange by rememberUpdatedState(onScrubbingChange)
 
-    var editingParams by remember { mutableStateOf(ColorRecipeParams.DEFAULT) }
+    val openingInitialParams = remember(lutId) { initialParams }
+    var editingParams by remember(lutId) { mutableStateOf(openingInitialParams ?: ColorRecipeParams.DEFAULT) }
     var saveJob by remember { mutableStateOf<Job?>(null) }
     var hasPendingLutSave by remember { mutableStateOf(false) }
     var isScrubbing by remember { mutableStateOf(false) }
@@ -62,7 +67,6 @@ fun LutEditBottomSheet(
         animationSpec = tween(140),
         label = "lutEditSheetBgAlpha",
     )
-    val openingInitialParams = remember(lutId) { initialParams }
 
     fun loadParams(params: ColorRecipeParams) {
         editingParams = params
@@ -100,6 +104,7 @@ fun LutEditBottomSheet(
 
     DisposableEffect(lutId, editorTarget) {
         onDispose {
+            currentOnScrubbingChange?.invoke(false)
             flushLutSave()
         }
     }
@@ -137,7 +142,10 @@ fun LutEditBottomSheet(
                 null
             },
             containerColor = if (backdrop != null) Color.Transparent else DefaultColorRecipePanelContainerColor,
-            onScrubbingChange = { isScrubbing = it },
+            onScrubbingChange = {
+                isScrubbing = it
+                currentOnScrubbingChange?.invoke(it)
+            },
             modifier = contentModifier
         )
     }
@@ -151,6 +159,7 @@ fun LutEditBottomSheet(
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             modifier = modifier,
             dragHandle = null,
+            onSheetHeightChanged = onSheetHeightChanged,
         ) {
             Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
                 editorContent(Modifier.fillMaxWidth())
@@ -161,7 +170,11 @@ fun LutEditBottomSheet(
             backdrop = backdrop,
             onDismissRequest = dismissEditor,
             backgroundAlpha = { sheetBackgroundAlpha },
-            modifier = modifier,
+            modifier = if (onSheetHeightChanged != null) {
+                modifier.onSizeChanged { onSheetHeightChanged(it.height) }
+            } else {
+                modifier
+            },
         ) {
             val scrollState = rememberScrollState()
             editorContent(Modifier.fillMaxWidth().verticalScroll(scrollState, enabled = scrollState.maxValue > 0))

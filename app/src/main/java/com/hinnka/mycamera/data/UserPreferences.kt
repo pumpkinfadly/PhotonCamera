@@ -1,5 +1,6 @@
 package com.hinnka.mycamera.data
 
+import android.util.Size
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import com.hinnka.mycamera.data.PreferenceKeys as K
@@ -12,6 +13,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import com.hinnka.mycamera.camera.AspectRatio
 import com.hinnka.mycamera.camera.CustomCaptureSettings
 import com.hinnka.mycamera.camera.CustomFocalLengthValue
+import com.hinnka.mycamera.camera.CustomSessionModeSettings
 import com.hinnka.mycamera.camera.CustomVendorKeySettings
 import com.hinnka.mycamera.camera.GridStyle
 import com.hinnka.mycamera.camera.IszLensConfig
@@ -33,7 +35,6 @@ import com.hinnka.mycamera.model.CameraPreset
 import com.hinnka.mycamera.model.ColorRecipeParams
 import com.hinnka.mycamera.model.LutSelectorMode
 import com.hinnka.mycamera.processor.BokehStyle
-import com.hinnka.mycamera.processor.MgcRawMaxMode
 import com.hinnka.mycamera.processor.PhotonSensorSizeGroup
 import com.hinnka.mycamera.raw.CanonPictureStyle
 import com.hinnka.mycamera.raw.ColorSpace
@@ -43,6 +44,8 @@ import com.hinnka.mycamera.raw.HncsRenderIntent
 import com.hinnka.mycamera.raw.LumixPhotoStyle
 import com.hinnka.mycamera.raw.RawAdaptiveExposureMode
 import com.hinnka.mycamera.raw.RawColorCalibrationMode
+import com.hinnka.mycamera.raw.RawDemosaicAlgorithm
+import com.hinnka.mycamera.raw.RawProcessingMode
 import com.hinnka.mycamera.raw.RawDenoiseDefaults
 import com.hinnka.mycamera.raw.RawGoogleLtmDehazeOptions
 import com.hinnka.mycamera.raw.RawNoiseProfileManager
@@ -143,6 +146,7 @@ class UserPreferences internal constructor(
     }
     var rawBaselineLutId by nullableString("raw_baseline_lut_id")
     var rawDcpId by nullableString("raw_dcp_id")
+    var rawCalibrationDcpId by nullableString("raw_calibration_dcp_id")
     var rawExposureCompensation by float("raw_exposure_compensation", 0f, normalize = { it.coerceIn(-4f, 4f) })
     var rawHighlightsAdjustment by float("raw_highlights_adjustment", 0f, normalize = { it.coerceIn(-1f, 1f) })
     var rawShadowsAdjustment by float("raw_shadows_adjustment", 0f, normalize = { it.coerceIn(-1f, 1f) })
@@ -162,6 +166,7 @@ class UserPreferences internal constructor(
     var developAnimationStyle by enum("develop_animation_style", DevelopAnimationStyle.FILM)
     var uiStyle by enum("camera_ui_style", CameraUiStyle.CLASSIC)
     var useDynamicColor by bool("m3_dynamic_color", true)
+    var classicViewfinderRoundedCorners by bool("classic_viewfinder_rounded_corners", false)
     var uiStyleOnboardingCompleted by bool("ui_style_onboarding_completed", false)
     var backgroundImage by string("background_image", "camera_bg")  // 背景图资源名或文件路径
     var captureButtonColor by int("capture_button_color", 0xFFFFFFFF.toInt())
@@ -266,6 +271,11 @@ class UserPreferences internal constructor(
         p.put(K.RAW_DCP_IDS_BY_LENS_KEY, CameraPreset.normalizeRawDcpIdsByLens(remapped).takeIf { it.isNotEmpty() }
             ?.let(::serializeNullableStringMap))
     }
+    var rawCalibrationDcpIdsByLens: Map<String, String?> by stored({ p -> parseNullableStringMap(p[K.RAW_CALIBRATION_DCP_IDS_BY_LENS_KEY]) }) { p, v ->
+        val remapped = v.remapIszLensKeys(iszLensIdAliases.legacyIszIdRemaps())
+        p.put(K.RAW_CALIBRATION_DCP_IDS_BY_LENS_KEY, CameraPreset.normalizeRawDcpIdsByLens(remapped).takeIf { it.isNotEmpty() }
+            ?.let(::serializeNullableStringMap))
+    }
     var rawTuningProfileId: String by string(
         "raw_tuning_profile_id",
         RawTuningProfileManager.DEFAULT_PROFILE_ID,
@@ -340,7 +350,7 @@ class UserPreferences internal constructor(
             filmicWhiteRelativeExposure = p[K.RAW_FILMIC_WHITE_RELATIVE_EXPOSURE_KEY]
                 ?: RawToneMappingParameters.FILMIC_WHITE_RELATIVE_EXPOSURE_DEFAULT,
             useProfileToneMap = p[K.RAW_PROFILE_TONE_MAP_KEY] ?: true,
-            useOppoMasterToneMap = p[K.RAW_OPPO_MASTER_TONE_MAP_KEY] ?: false,
+            useFilmToneMap = p[K.RAW_FILM_TONE_MAP_KEY] ?: false,
             lumixPhotoStyle = LumixPhotoStyle.fromPersistedValue(p[K.RAW_LUMIX_PHOTO_STYLE_KEY]),
             canonPictureStyle = CanonPictureStyle.fromPersistedValue(p[K.RAW_CANON_PICTURE_STYLE_KEY]),
             canonExposureCompensationEv = p[K.RAW_CANON_EXPOSURE_COMPENSATION_KEY]
@@ -349,6 +359,7 @@ class UserPreferences internal constructor(
             hncsColorMatchingEnabled = p[K.RAW_HNCS_COLOR_MATCHING_KEY] ?: true,
             canonUseR5ColorMatrix = p[K.RAW_CANON_USE_R5_COLOR_MATRIX_KEY] ?: false,
             leicaUseM9ColorMatrix = p[K.RAW_LEICA_USE_M9_COLOR_MATRIX_KEY] ?: false,
+            oppoMasterVignetteEnabled = p[K.RAW_OPPO_MASTER_VIGNETTE_ENABLED_KEY] ?: true,
         ).withAdaptiveExposureMode(rawAdaptiveExposureModeForLens(null))
     }) { p, v ->
         p[K.RAW_AGX_BLACK_RELATIVE_EXPOSURE_KEY] = v.agxBlackRelativeExposure
@@ -358,7 +369,7 @@ class UserPreferences internal constructor(
         p[K.RAW_FILMIC_BLACK_RELATIVE_EXPOSURE_KEY] = v.filmicBlackRelativeExposure
         p[K.RAW_FILMIC_WHITE_RELATIVE_EXPOSURE_KEY] = v.filmicWhiteRelativeExposure
         p[K.RAW_PROFILE_TONE_MAP_KEY] = v.useProfileToneMap
-        p[K.RAW_OPPO_MASTER_TONE_MAP_KEY] = v.useOppoMasterToneMap
+        p[K.RAW_FILM_TONE_MAP_KEY] = v.useFilmToneMap
         p[K.RAW_LUMIX_PHOTO_STYLE_KEY] = v.lumixPhotoStyle.assetName
         p[K.RAW_CANON_PICTURE_STYLE_KEY] = v.canonPictureStyle.persistedValue
         p[K.RAW_CANON_EXPOSURE_COMPENSATION_KEY] = v.canonExposureCompensationEv
@@ -366,22 +377,29 @@ class UserPreferences internal constructor(
         p[K.RAW_HNCS_COLOR_MATCHING_KEY] = v.hncsColorMatchingEnabled
         p[K.RAW_CANON_USE_R5_COLOR_MATRIX_KEY] = v.canonUseR5ColorMatrix
         p[K.RAW_LEICA_USE_M9_COLOR_MATRIX_KEY] = v.leicaUseM9ColorMatrix
+        p[K.RAW_OPPO_MASTER_VIGNETTE_ENABLED_KEY] = v.oppoMasterVignetteEnabled
     }
     var rawAdaptiveExposureModeOverride: RawAdaptiveExposureMode? by stored({ p ->
         RawAdaptiveExposureMode.parsePersistedValue(p[K.RAW_ADAPTIVE_EXPOSURE_MODE_KEY])
+            ?.takeUnless(RawAdaptiveExposureMode::usesQualcommAdrc)
     }) { p, v ->
-        p.put(K.RAW_ADAPTIVE_EXPOSURE_MODE_KEY, v?.persistedValue)
+        p.put(
+            K.RAW_ADAPTIVE_EXPOSURE_MODE_KEY,
+            v?.takeUnless(RawAdaptiveExposureMode::usesQualcommAdrc)?.persistedValue,
+        )
     }
-    var googleLtmDehazeEnabled: Boolean by bool("google_ltm_dehaze_enabled", true)
-    var googleLtmDhaEnabled: Boolean by bool("google_ltm_dha_enabled", true)
+    var googleLtmDehazeEnabled: Boolean by bool("google_ltm_dehaze_enabled", false)
+    var googleLtmDhaEnabled: Boolean by bool("google_ltm_dha_enabled", false)
     internal val googleLtmDehazeOptions: RawGoogleLtmDehazeOptions
         get() = RawGoogleLtmDehazeOptions(googleLtmDehazeEnabled, googleLtmDhaEnabled)
 
     internal fun rawAdaptiveExposureModeForLens(
         lensId: String?,
         sensorSizeGroup: PhotonSensorSizeGroup? = null,
-    ): RawAdaptiveExposureMode = rawAdaptiveExposureModeOverride
-        ?: rawTuningConfiguration.settingsForLens(resolveIszCameraId(lensId), sensorSizeGroup).rawAdaptiveExposureMode
+    ): RawAdaptiveExposureMode = (
+        rawAdaptiveExposureModeOverride
+            ?: rawTuningConfiguration.settingsForLens(resolveIszCameraId(lensId), sensorSizeGroup).rawAdaptiveExposureMode
+    ).takeUnless(RawAdaptiveExposureMode::usesQualcommAdrc) ?: RawAdaptiveExposureMode.DEFAULT
 
     /** 以下五项按 cameraId 存储 DNG 元数据校正。 */
     var rawBlackLevelModes: Map<String, String> by stored({ p -> parseMapString(p[K.RAW_BLACK_LEVEL_MODES_KEY]) }) { p, v ->
@@ -435,6 +453,9 @@ class UserPreferences internal constructor(
     var customVendorKeySettings: CustomVendorKeySettings by stored({ p ->
         CustomVendorKeySettings.deserialize(p[K.CUSTOM_VENDOR_KEY_SETTINGS])
     }) { p, v -> p.put(K.CUSTOM_VENDOR_KEY_SETTINGS, v.takeIf { it.isEnabled }?.serialize()) }
+    var customSessionModeSettings: CustomSessionModeSettings by stored({ p ->
+        CustomSessionModeSettings.deserialize(p[K.CUSTOM_SESSION_MODE_SETTINGS])
+    }) { p, v -> p.put(K.CUSTOM_SESSION_MODE_SETTINGS, v.takeIf { it.isEnabled }?.serialize()) }
     var meteringMode: MeteringMode by stored({ p ->
         MeteringMode.valueOf(p[K.METERING_MODE] ?: MeteringMode.SYSTEM_DEFAULT.name)
     }) { p, v -> p[K.METERING_MODE] = v.name }
@@ -442,6 +463,18 @@ class UserPreferences internal constructor(
     var cameraOrientationOffsets: Map<String, Int> by stored({ p ->
         parseCameraOrientationOffsets(p[K.CAMERA_ORIENTATION_OFFSETS])
     }) { p, v -> p[K.CAMERA_ORIENTATION_OFFSETS] = serializeCameraOrientationOffsets(v.filterValues { it != 0 }) }
+    /** 照片模式按镜头覆盖的预览分辨率；未设置表示自动。 */
+    var photoPreviewResolutions: Map<String, Size> by stored({ p ->
+        parseCameraResolutionMap(p[K.PHOTO_PREVIEW_RESOLUTIONS])
+    }) { p, v ->
+        p.put(K.PHOTO_PREVIEW_RESOLUTIONS, serializeCameraResolutionMap(v).takeIf { it.isNotEmpty() })
+    }
+    /** 照片模式按镜头覆盖的拍摄分辨率；未设置表示自动。 */
+    var photoCaptureResolutions: Map<String, Size> by stored({ p ->
+        parseCameraResolutionMap(p[K.PHOTO_CAPTURE_RESOLUTIONS])
+    }) { p, v ->
+        p.put(K.PHOTO_CAPTURE_RESOLUTIONS, serializeCameraResolutionMap(v).takeIf { it.isNotEmpty() })
+    }
     /** 常用滤镜的拍照次数；使用独立 key，旧的预览选用次数不参与统计。
      * null 表示尚未从收藏或内置滤镜初始化。 */
     var frequentLutUsage: Map<String, Long>? by json(
@@ -512,9 +545,22 @@ class UserPreferences internal constructor(
         p[K.JPG_MULTI_FRAME_DENOISE_OUTPUT_SCALE] =
             MultiFrameConfig.normalizeOutputScale(outputScale = v, fallback = MultiFrameConfig.DEFAULT_SUPER_RESOLUTION_SCALE)
     }
-    var hdrPlusMergeMode: MgcRawMaxMode by stored({ p ->
-        MgcRawMaxMode.entries.firstOrNull { it.name == p[K.HDR_PLUS_MERGE_MODE] } ?: MgcRawMaxMode.DEFAULT
-    }) { p, v -> p[K.HDR_PLUS_MERGE_MODE] = v.name }
+    /** 专业模式处理模式：高质量（多帧融合）或快速（单帧）。 */
+    var rawProcessingMode: RawProcessingMode by stored({ p ->
+        val storedMode = p[K.RAW_PROCESSING_MODE]
+        when {
+            storedMode != null -> RawProcessingMode.fromName(storedMode)
+            !hdrPlusBracketExposureEnabled && (
+                p[K.HDR_PLUS_FRAME_COUNT] == 1 ||
+                    RawTuningConfiguration.hasLegacySingleFrameHdrPlusCount(p[K.RAW_TUNING_CONFIGURATION])
+                ) -> RawProcessingMode.FAST
+            else -> RawProcessingMode.DEFAULT
+        }
+    }) { p, v -> p[K.RAW_PROCESSING_MODE] = v.name }
+    /** 专业模式单帧标准 Bayer 解马赛克算法。多帧固定使用 Sabre Resolve。 */
+    var rawDemosaicAlgorithm: RawDemosaicAlgorithm by stored({ p ->
+        RawDemosaicAlgorithm.fromName(p[K.RAW_DEMOSAIC_ALGORITHM])
+    }) { p, v -> p[K.RAW_DEMOSAIC_ALGORITHM] = v.name }
     /** 包围曝光限制应用于当前镜头的有效帧数。 */
     var hdrPlusBracketExposureEnabled: Boolean by stored({ p ->
         p[K.HDR_PLUS_BRACKET_EXPOSURE_ENABLED] ?: MultiFrameConfig.DEFAULT_HDR_PLUS_BRACKET_EXPOSURE
@@ -532,16 +578,6 @@ class UserPreferences internal constructor(
     var ultraHighResolutionFrameCount: Int by commonRawTuning(RawTuningSettings::ultraHighResolutionFrameCount) { value ->
         copy(ultraHighResolutionFrameCount = MultiFrameConfig.normalizeUltraHighResolutionFrameCount(value))
     }
-    var hdrPlusLongFrameExposureEv: Float by stored({ p ->
-        MultiFrameConfig.normalizeLongFrameExposureEv(
-            p[K.HDR_PLUS_LONG_FRAME_EXPOSURE_EV] ?: MultiFrameConfig.LONG_FRAME_EXPOSURE_EV.toFloat(),
-        )
-    }) { p, v -> p[K.HDR_PLUS_LONG_FRAME_EXPOSURE_EV] = MultiFrameConfig.normalizeLongFrameExposureEv(v) }
-    var hdrPlusShortFrameExposureEv: Float by stored({ p ->
-        MultiFrameConfig.normalizeShortFrameExposureEv(
-            p[K.HDR_PLUS_SHORT_FRAME_EXPOSURE_EV] ?: MultiFrameConfig.DEFAULT_SHORT_FRAME_EXPOSURE_EV,
-        )
-    }) { p, v -> p[K.HDR_PLUS_SHORT_FRAME_EXPOSURE_EV] = MultiFrameConfig.normalizeShortFrameExposureEv(v) }
     var mlAeMaxHdrRatio: Float by stored({ p ->
         RawSceneExposureMath.normalizeConfiguredMaxHdrRatio(
             p[K.ML_AE_MAX_HDR_RATIO] ?: RawSceneExposureMath.FAST_MOMENTS_MAX_HDR_RATIO,
@@ -766,9 +802,17 @@ class UserPreferences internal constructor(
     fun rawDcpIdForLens(lensId: String?): String? =
         resolveRawDcpIdForLens(rawDcpId, rawDcpIdsByLens, resolveIszCameraId(lensId))
 
+    fun rawCalibrationDcpIdForLens(lensId: String?): String? =
+        resolveRawDcpIdForLens(rawCalibrationDcpId, rawCalibrationDcpIdsByLens, resolveIszCameraId(lensId))
+
     fun hasRawDcpLensOverride(lensId: String?): Boolean {
         val normalizedLensId = resolveIszCameraId(lensId)?.takeIf { it.isNotBlank() } ?: return false
         return rawDcpIdsByLens.containsKey(normalizedLensId)
+    }
+
+    fun hasRawCalibrationDcpLensOverride(lensId: String?): Boolean {
+        val normalizedLensId = resolveIszCameraId(lensId)?.takeIf { it.isNotBlank() } ?: return false
+        return rawCalibrationDcpIdsByLens.containsKey(normalizedLensId)
     }
 
     fun rawNoiseProfileIdForLens(
@@ -982,6 +1026,7 @@ internal object PreferenceKeys {
     val RAW_BASELINE_LUT_ID_KEY = stringPreferencesKey("raw_baseline_lut_id")
     val RAW_BASELINE_LUT_CONFIGURED_KEY = booleanPreferencesKey("raw_baseline_lut_configured")
     val RAW_DCP_IDS_BY_LENS_KEY = stringPreferencesKey("raw_dcp_ids_by_lens")
+    val RAW_CALIBRATION_DCP_IDS_BY_LENS_KEY = stringPreferencesKey("raw_calibration_dcp_ids_by_lens")
     val RAW_NOISE_PROFILE_ID_KEY = stringPreferencesKey("raw_noise_profile_id")
     val RAW_NOISE_PROFILE_IDS_BY_LENS_KEY = stringPreferencesKey("raw_noise_profile_ids_by_lens")
     val RAW_TUNING_PROFILE_ID = stringPreferencesKey("raw_tuning_profile_id")
@@ -995,7 +1040,7 @@ internal object PreferenceKeys {
     val RAW_FILMIC_BLACK_RELATIVE_EXPOSURE_KEY = floatPreferencesKey("raw_filmic_black_relative_exposure")
     val RAW_FILMIC_WHITE_RELATIVE_EXPOSURE_KEY = floatPreferencesKey("raw_filmic_white_relative_exposure")
     val RAW_PROFILE_TONE_MAP_KEY = booleanPreferencesKey("raw_profile_tone_map")
-    val RAW_OPPO_MASTER_TONE_MAP_KEY = booleanPreferencesKey("raw_oppo_master_tone_map")
+    val RAW_FILM_TONE_MAP_KEY = booleanPreferencesKey("raw_film_tone_map")
     val RAW_ADAPTIVE_EXPOSURE_MODE_KEY = stringPreferencesKey("raw_adaptive_exposure_mode")
     val RAW_LUMIX_PHOTO_STYLE_KEY = stringPreferencesKey("raw_lumix_photo_style")
     val RAW_CANON_PICTURE_STYLE_KEY = stringPreferencesKey("raw_canon_picture_style")
@@ -1004,6 +1049,7 @@ internal object PreferenceKeys {
     val RAW_HNCS_COLOR_MATCHING_KEY = booleanPreferencesKey("raw_hncs_color_matching_enabled")
     val RAW_CANON_USE_R5_COLOR_MATRIX_KEY = booleanPreferencesKey("raw_canon_use_r5_color_matrix")
     val RAW_LEICA_USE_M9_COLOR_MATRIX_KEY = booleanPreferencesKey("raw_leica_use_m9_color_matrix")
+    val RAW_OPPO_MASTER_VIGNETTE_ENABLED_KEY = booleanPreferencesKey("raw_oppo_master_vignette_enabled")
     val RAW_DRO_ENABLED_KEY = booleanPreferencesKey("raw_dro_enabled")
     val RAW_SPECTRAL_FILM_TUNINGS_BY_STOCK_KEY = stringPreferencesKey("raw_spectral_film_tunings_by_stock")
     val RAW_BLACK_LEVEL_MODES_KEY = stringPreferencesKey("raw_black_level_modes")
@@ -1023,6 +1069,7 @@ internal object PreferenceKeys {
     val PHOTO_SAVE_TREE_URI = stringPreferencesKey("photo_save_tree_uri")
     val VENDOR_CAPTURE_SETTINGS = stringPreferencesKey("vendor_capture_settings")
     val CUSTOM_VENDOR_KEY_SETTINGS = stringPreferencesKey("custom_vendor_key_settings")
+    val CUSTOM_SESSION_MODE_SETTINGS = stringPreferencesKey("custom_session_mode_settings")
     val USE_RAW = booleanPreferencesKey("use_raw")
     val METERING_MODE = stringPreferencesKey("metering_mode")
     val FILTER_ORDER = stringPreferencesKey("filter_order")
@@ -1031,6 +1078,8 @@ internal object PreferenceKeys {
     val CATEGORY_ORDER_JSON = stringPreferencesKey("category_order_json")
     val LUT_SELECTOR_MODE = stringPreferencesKey("lut_selector_mode")
     val CAMERA_ORIENTATION_OFFSETS = stringPreferencesKey("camera_orientation_offsets")
+    val PHOTO_PREVIEW_RESOLUTIONS = stringPreferencesKey("photo_preview_resolutions")
+    val PHOTO_CAPTURE_RESOLUTIONS = stringPreferencesKey("photo_capture_resolutions")
     val USE_JPG_MAX = booleanPreferencesKey("use_jpg_max")
     val USE_RAW_MAX = booleanPreferencesKey("use_raw_max")
     val LEGACY_USE_MULTI_FRAME = booleanPreferencesKey("use_multi_frame")
@@ -1039,14 +1088,13 @@ internal object PreferenceKeys {
     val JPG_MULTI_FRAME_DENOISE_OUTPUT_SCALE = floatPreferencesKey("jpg_multi_frame_denoise_output_scale")
     val HDR_PLUS_FRAME_COUNT = intPreferencesKey("hdr_plus_frame_count")
     val ULTRA_HIGH_RESOLUTION_FRAME_COUNT = intPreferencesKey("ultra_high_resolution_frame_count")
-    val HDR_PLUS_MERGE_MODE = stringPreferencesKey("hdr_plus_merge_mode")
     val HDR_PLUS_BRACKET_EXPOSURE_ENABLED = booleanPreferencesKey("hdr_plus_bracket_exposure_enabled")
-    val HDR_PLUS_LONG_FRAME_EXPOSURE_EV = floatPreferencesKey("hdr_plus_long_frame_exposure_ev")
-    val HDR_PLUS_SHORT_FRAME_EXPOSURE_EV = floatPreferencesKey("hdr_plus_short_frame_exposure_ev")
     val ML_AE_MAX_HDR_RATIO = floatPreferencesKey("ml_ae_max_hdr_ratio")
     val LEGACY_USE_SUPER_RESOLUTION = booleanPreferencesKey("use_super_resolution")
     val RAW_MAX_OUTPUT_SCALE = floatPreferencesKey("raw_max_output_scale")
     val RAW_OUTPUT_UPSCALE_MODE = stringPreferencesKey("raw_output_upscale_mode")
+    val RAW_PROCESSING_MODE = stringPreferencesKey("raw_processing_mode")
+    val RAW_DEMOSAIC_ALGORITHM = stringPreferencesKey("raw_demosaic_algorithm")
     val RAW_COLOR_CALIBRATION_MODE = stringPreferencesKey("raw_color_calibration_mode")
     val LEGACY_RAW_SUPER_RESOLUTION_SCALE = floatPreferencesKey("raw_super_resolution_scale")
     val USE_HEIC_EXPORT = booleanPreferencesKey("use_heic_export")

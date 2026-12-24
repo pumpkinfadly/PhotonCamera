@@ -25,11 +25,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hinnka.mycamera.ui.theme.AccentColor
 import com.hinnka.mycamera.R
-import com.hinnka.mycamera.camera.AspectRatio
 import com.hinnka.mycamera.ui.components.ColorRecipePanel
 import com.hinnka.mycamera.ui.components.LutSelector
 import com.hinnka.mycamera.ui.components.CurveChannel
 import com.hinnka.mycamera.raw.HncsFilmCurveMode
+import com.hinnka.mycamera.raw.DcpManager
 import com.hinnka.mycamera.raw.RawProfileToneMapMode
 import com.hinnka.mycamera.raw.LumixPhotoStyle
 import com.hinnka.mycamera.raw.CanonPictureStyle
@@ -45,6 +45,7 @@ import com.hinnka.mycamera.ui.components.RawBaselineColorCorrectionSelector
 import com.hinnka.mycamera.ui.components.LumixPhotoStyleSelector
 import com.hinnka.mycamera.ui.components.CanonPictureStyleSelector
 import com.hinnka.mycamera.ui.components.CanonExposureCompensationSetting
+import com.hinnka.mycamera.ui.components.RawCameraCalibrationSelector
 import com.hinnka.mycamera.ui.components.RawDcpSelector
 import com.hinnka.mycamera.ui.components.RawEngineToneCurveControls
 import com.hinnka.mycamera.ui.components.FotufilmControls
@@ -85,12 +86,11 @@ fun PresetEditorScreen(
     var selectedLutId by remember { mutableStateOf(sourcePreset.lutId) }
     var colorRecipe by remember { mutableStateOf(sourcePreset.colorRecipe) }
     var effects by remember { mutableStateOf(sourcePreset.effects) }
-    var aspectRatio by remember { mutableStateOf(sourcePreset.aspectRatio) }
-    var ultraHdrGainMapEnabled by remember { mutableStateOf(sourcePreset.ultraHdrGainMapEnabled) }
     var frameId by remember { mutableStateOf(sourcePreset.frameId) }
 
     var rawDcpId by remember { mutableStateOf(sourcePreset.rawDcpId) }
-    var rawDcpIdsByLens by remember { mutableStateOf(sourcePreset.rawDcpIdsByLens) }
+    var rawCalibrationDcpId by remember { mutableStateOf(sourcePreset.rawCalibrationDcpId) }
+    var rawCalibrationDcpIdsByLens by remember { mutableStateOf(sourcePreset.rawCalibrationDcpIdsByLens) }
     var rawMaxSharpening by remember { mutableStateOf(sourcePreset.rawMaxSharpening) }
     var rawMaxNoiseReduction by remember { mutableStateOf(sourcePreset.rawMaxNoiseReduction) }
     var rawMaxChromaNoiseReduction by remember { mutableStateOf(sourcePreset.rawMaxChromaNoiseReduction) }
@@ -108,8 +108,9 @@ fun PresetEditorScreen(
     var rawCanonPictureStyle by remember { mutableStateOf(CanonPictureStyle.fromPersistedValue(sourcePreset.rawCanonPictureStyle)) }
     var rawCanonUseR5ColorMatrix by remember { mutableStateOf(sourcePreset.rawCanonUseR5ColorMatrix) }
     var rawLeicaUseM9ColorMatrix by remember { mutableStateOf(sourcePreset.rawLeicaUseM9ColorMatrix) }
+    var rawOppoMasterVignetteEnabled by remember { mutableStateOf(sourcePreset.rawOppoMasterVignetteEnabled) }
     var rawCanonExposureCompensationEv by remember { mutableStateOf(sourcePreset.rawCanonExposureCompensationEv) }
-    var rawOppoMasterToneMap by remember { mutableStateOf(sourcePreset.rawOppoMasterToneMap) }
+    var rawFilmToneMap by remember { mutableStateOf(sourcePreset.rawFilmToneMap) }
     var rawSpectralFilmStock by remember { mutableStateOf(sourcePreset.rawSpectralFilmStock) }
     var rawSpectralFilmPrint by remember { mutableStateOf(sourcePreset.rawSpectralFilmPrint) }
     var rawFotufilmDocument by remember {
@@ -122,7 +123,6 @@ fun PresetEditorScreen(
                 }
         )
     }
-    var rawDROMode by remember { mutableStateOf(sourcePreset.rawDROMode) }
 
     // 专业模式基准色彩校正
     var rawBaselineLutId by remember { mutableStateOf(sourcePreset.rawBaselineLutId) }
@@ -139,11 +139,11 @@ fun PresetEditorScreen(
         lutId = selectedLutId,
         colorRecipe = colorRecipe,
         effects = effects,
-        aspectRatio = aspectRatio,
-        ultraHdrGainMapEnabled = ultraHdrGainMapEnabled,
         frameId = frameId,
         rawDcpId = rawDcpId,
-        rawDcpIdsByLens = rawDcpIdsByLens,
+        rawDcpIdsByLens = emptyMap(),
+        rawCalibrationDcpId = rawCalibrationDcpId,
+        rawCalibrationDcpIdsByLens = rawCalibrationDcpIdsByLens,
         rawHncsFilmCurveMode = rawHncsFilmCurveMode.persistedValue,
         rawRenderingEngine = rawRenderingEngine.name,
         rawMaxSharpening = rawMaxSharpening,
@@ -154,7 +154,7 @@ fun PresetEditorScreen(
         rawShadowsAdjustment = rawShadowsAdjustment,
         rawBlackPointCorrection = rawBlackPointCorrection,
         rawWhitePointCorrection = rawWhitePointCorrection,
-        rawOppoMasterToneMap = rawOppoMasterToneMap,
+        rawFilmToneMap = rawFilmToneMap,
         rawLumixPhotoStyle = rawLumixPhotoStyle.assetName,
         rawCanonPictureStyle = rawCanonPictureStyle.persistedValue,
         rawCanonExposureCompensationEv = rawCanonExposureCompensationEv,
@@ -162,6 +162,7 @@ fun PresetEditorScreen(
         rawHncsColorMatchingEnabled = rawHncsColorMatchingEnabled,
         rawCanonUseR5ColorMatrix = rawCanonUseR5ColorMatrix,
         rawLeicaUseM9ColorMatrix = rawLeicaUseM9ColorMatrix,
+        rawOppoMasterVignetteEnabled = rawOppoMasterVignetteEnabled,
         rawAgxBlackRelativeExposure = rawEngineToneCurve.agxBlackRelativeExposure,
         rawAgxWhiteRelativeExposure = rawEngineToneCurve.agxWhiteRelativeExposure,
         rawAgxToe = rawEngineToneCurve.agxToe,
@@ -171,7 +172,6 @@ fun PresetEditorScreen(
         rawSpectralFilmStock = rawSpectralFilmStock,
         rawSpectralFilmPrint = rawSpectralFilmPrint,
         rawFotufilmDocument = encodedDocument,
-        rawDROMode = rawDROMode,
         rawBaselineLutId = rawBaselineLutId
     )
     val initialForm = remember(sourcePreset) { editedPreset }
@@ -315,27 +315,6 @@ fun PresetEditorScreen(
                 )
             }
 
-            SettingsSection(
-                title = stringResource(R.string.aspect_ratio),
-                showTitle = false,
-                isExpandable = false
-            ) {
-                val topSheetAspectRatios by preferenceValue { it.topSheetAspectRatios }
-                DropdownSettingItem(
-                    title = stringResource(R.string.aspect_ratio),
-                    value = AspectRatio.valueOf(aspectRatio).getDisplayName(),
-                    options = topSheetAspectRatios.map { it.getDisplayName() },
-                    isLoading = false,
-                    onExpanded = {},
-                    onOptionSelected = { selectedLabel ->
-                        val matchedKey = topSheetAspectRatios.find { it.getDisplayName() == selectedLabel }
-                        if (matchedKey != null) {
-                            aspectRatio = matchedKey.name
-                        }
-                    }
-                )
-            }
-
             val editBaselineRecipe: (String, LutEditorTarget) -> Unit = { lutId, target ->
                 baselineRecipeEditLutId = lutId
                 baselineRecipeEditorTarget = target
@@ -359,15 +338,6 @@ fun PresetEditorScreen(
                 isExpanded = expandProfessionalSettings,
                 onToggleExpand = { expandProfessionalSettings = !expandProfessionalSettings }
             ) {
-                SwitchSettingItem(
-                    title = stringResource(R.string.settings_ultra_hdr_gain_map),
-                    description = stringResource(R.string.settings_ultra_hdr_gain_map_description),
-                    checked = ultraHdrGainMapEnabled,
-                    onCheckedChange = { ultraHdrGainMapEnabled = it },
-                )
-
-                HorizontalDivider(color = Color.White.copy(alpha = 0.05f), modifier = Modifier.padding(vertical = 8.dp))
-
                 SliderSettingItem(
                     title = stringResource(R.string.settings_raw_exposure_compensation),
                     value = rawExposureCompensation,
@@ -451,7 +421,7 @@ fun PresetEditorScreen(
 
                 val engineNames = RawRenderingEngine.entries.associateWith { engine ->
                     when (engine) {
-                        RawRenderingEngine.AdobeCurve -> stringResource(R.string.settings_raw_color_engine_adobe_curve)
+                        RawRenderingEngine.Standard -> stringResource(R.string.settings_raw_color_engine_adobe_curve)
                         RawRenderingEngine.AgX -> stringResource(R.string.settings_raw_color_engine_agx)
                         RawRenderingEngine.DarktableSigmoid -> stringResource(R.string.settings_raw_color_engine_darktable_sigmoid)
                         RawRenderingEngine.DarktableFilmic -> stringResource(R.string.settings_raw_color_engine_darktable_filmic)
@@ -459,6 +429,7 @@ fun PresetEditorScreen(
                         RawRenderingEngine.Lumix -> stringResource(R.string.settings_raw_color_engine_lumix)
                         RawRenderingEngine.Canon -> stringResource(R.string.settings_raw_color_engine_canon)
                         RawRenderingEngine.Leica -> stringResource(R.string.settings_raw_color_engine_leica)
+                        RawRenderingEngine.OppoMaster -> stringResource(R.string.settings_raw_profile_tone_map_oppo_master)
                         RawRenderingEngine.Fotufilm -> stringResource(R.string.settings_raw_color_engine_fotufilm)
                         RawRenderingEngine.Hncs -> stringResource(
                             R.string.settings_raw_color_engine_hncs
@@ -579,6 +550,15 @@ fun PresetEditorScreen(
                     )
                 }
 
+                AnimatedVisibility(visible = rawRenderingEngine.isOppoMaster) {
+                    SwitchSettingItem(
+                        title = stringResource(R.string.settings_raw_oppo_master_vignette),
+                        description = stringResource(R.string.settings_raw_oppo_master_vignette_description),
+                        checked = rawOppoMasterVignetteEnabled,
+                        onCheckedChange = { rawOppoMasterVignetteEnabled = it },
+                    )
+                }
+
                 AnimatedVisibility(visible = rawRenderingEngine.isCanon) {
                     Column {
                         CanonPictureStyleSelector(
@@ -592,49 +572,39 @@ fun PresetEditorScreen(
                     }
                 }
 
-                AnimatedVisibility(visible = rawRenderingEngine == RawRenderingEngine.AdobeCurve) {
+                AnimatedVisibility(visible = rawRenderingEngine == RawRenderingEngine.Standard) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         HorizontalDivider(
                             color = Color.White.copy(alpha = 0.05f),
                             modifier = Modifier.padding(vertical = 8.dp)
                         )
 
-                        val toneMapLabels = mapOf(
-                            RawProfileToneMapMode.Default to stringResource(R.string.settings_raw_profile_tone_map_default),
-                            RawProfileToneMapMode.OppoMaster to stringResource(R.string.settings_raw_profile_tone_map_oppo_master),
-                        )
-                        val selectedToneMapMode = when {
-                            rawOppoMasterToneMap -> RawProfileToneMapMode.OppoMaster
-                            else -> RawProfileToneMapMode.Default
+                        val effectivePresetProfileId = rawDcpId ?: when {
+                            rawFilmToneMap -> DcpManager.BUILTIN_PROFILE_FILM
+                            else -> DcpManager.DEFAULT_PROFILE_ID
                         }
-                        DropdownSettingItem(
-                            title = stringResource(R.string.settings_raw_profile_tone_map),
-                            description = stringResource(R.string.settings_raw_profile_tone_map_description),
-                            value = toneMapLabels[selectedToneMapMode].orEmpty(),
-                            options = RawProfileToneMapMode.values().mapNotNull { toneMapLabels[it] },
-                            isLoading = false,
-                            onExpanded = {},
-                            onOptionSelected = { selectedLabel ->
-                                val selectedMode = toneMapLabels.entries
-                                    .firstOrNull { it.value == selectedLabel }
-                                    ?.key
-                                    ?: RawProfileToneMapMode.Default
-                                rawOppoMasterToneMap = selectedMode == RawProfileToneMapMode.OppoMaster
-                            }
-                        )
+                        val presetProfileTakesOverCalibration =
+                            availableDcps.firstOrNull { it.id == effectivePresetProfileId }?.takesOverCameraCalibration == true
 
-                        HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.05f),
-                            modifier = Modifier.padding(vertical = 8.dp)
-                        )
-
-                        RawDcpSelector(
-                            selectedDcpId = rawDcpId,
-                            rawDcpIdsByLens = rawDcpIdsByLens,
+                        RawCameraCalibrationSelector(
+                            selectedCalibrationDcpId = rawCalibrationDcpId,
+                            rawCalibrationDcpIdsByLens = rawCalibrationDcpIdsByLens,
                             lensOptions = rawDcpLensOptions(cameraState.availableCameras),
                             availableDcps = availableDcps,
-                            onSelectDcp = { rawDcpId = it },
-                            onRawDcpIdsByLensChange = { rawDcpIdsByLens = it }
+                            isTakenOverByProfile = presetProfileTakesOverCalibration,
+                            onSelectCalibrationDcp = { rawCalibrationDcpId = it },
+                            onRawCalibrationDcpIdsByLensChange = { rawCalibrationDcpIdsByLens = it },
+                        )
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        RawDcpSelector(
+                            selectedDcpId = effectivePresetProfileId,
+                            availableDcps = availableDcps,
+                            onSelectDcp = { selectedId ->
+                                rawDcpId = selectedId
+                                rawFilmToneMap = false
+                            },
                         )
                     }
                 }
@@ -691,29 +661,6 @@ fun PresetEditorScreen(
                         )
                     }
                 }
-
-                /*HorizontalDivider(color = Color.White.copy(alpha = 0.05f), modifier = Modifier.padding(vertical = 8.dp))
-
-                val droMap = mapOf(
-                    "OFF" to stringResource(R.string.settings_dro_off),
-                    "DR100" to stringResource(R.string.settings_dro_dr100),
-                    "DR200" to stringResource(R.string.settings_dro_dr200),
-                    "DR400" to stringResource(R.string.settings_dro_dr400)
-                )
-                val currentDroLabel = droMap[rawDROMode] ?: stringResource(R.string.settings_dro_off)
-                DropdownSettingItem(
-                    title = stringResource(R.string.settings_dro_mode),
-                    value = currentDroLabel,
-                    options = droMap.values.toList(),
-                    isLoading = false,
-                    onExpanded = {},
-                    onOptionSelected = { selectedName ->
-                        val matchedKey = droMap.entries.find { it.value == selectedName }?.key
-                        if (matchedKey != null) {
-                            rawDROMode = matchedKey
-                        }
-                    }
-                )*/
 
                 HorizontalDivider(
                     color = Color.White.copy(alpha = 0.05f),

@@ -232,6 +232,7 @@ object GalleryMediaStore {
             rawWhitePointCorrection = metadata.rawWhitePointCorrection,
             rawLensShadingCorrectionEnabled = metadata.rawLensShadingCorrectionEnabled,
             rawDcpId = metadata.rawDcpId,
+            rawCalibrationDcpId = metadata.rawCalibrationDcpId,
             rawEmbeddedDngProfileId = metadata.rawEmbeddedDngProfileId,
             rawHncsProfileId = metadata.rawHncsProfileId,
             rawHncsRenderIntent = metadata.rawHncsRenderIntent.assetValue,
@@ -246,7 +247,8 @@ object GalleryMediaStore {
             rawFilmicWhiteRelativeExposure = metadata.rawToneMappingParameters.filmicWhiteRelativeExposure,
             legacyPhotonToneMap = false,
             rawProfileToneMap = metadata.rawToneMappingParameters.useProfileToneMap,
-            rawOppoMasterToneMap = metadata.rawToneMappingParameters.useOppoMasterToneMap,
+            rawOppoMasterToneMap = false,
+            rawFilmToneMap = metadata.rawToneMappingParameters.useFilmToneMap,
             rawLumixPhotoStyle = metadata.rawToneMappingParameters.lumixPhotoStyle.assetName,
             rawCanonPictureStyle = metadata.rawToneMappingParameters.canonPictureStyle.persistedValue,
             rawCanonExposureCompensationEv = RawToneMappingParameters.normalizeCanonExposureCompensation(
@@ -256,6 +258,7 @@ object GalleryMediaStore {
             rawHncsColorMatchingEnabled = metadata.rawToneMappingParameters.hncsColorMatchingEnabled,
             rawCanonUseR5ColorMatrix = metadata.rawToneMappingParameters.canonUseR5ColorMatrix,
             rawLeicaUseM9ColorMatrix = metadata.rawToneMappingParameters.leicaUseM9ColorMatrix,
+            rawOppoMasterVignetteEnabled = metadata.rawToneMappingParameters.oppoMasterVignetteEnabled,
             rawPhotonHdr = metadata.rawToneMappingParameters.usePhotonHdr,
             rawAppleProRawToneMap = false,
             frameId = metadata.frameId,
@@ -435,6 +438,7 @@ object GalleryMediaStore {
             rawWhitePointCorrection = rawWhitePointCorrection,
             rawLensShadingCorrectionEnabled = rawLensShadingCorrectionEnabled,
             rawDcpId = rawDcpId,
+            rawCalibrationDcpId = rawCalibrationDcpId,
             rawEmbeddedDngProfileId = rawEmbeddedDngProfileId,
             rawHncsProfileId = HncsProfileManager.DEFAULT_PROFILE_ID,
             rawHncsRenderIntent = HncsRenderIntent.Standard,
@@ -443,7 +447,7 @@ object GalleryMediaStore {
             ),
             rawRenderingEngine = RawRenderingEngine.fromPersistedName(
                 rawColorEngine,
-                fallback = RawRenderingEngine.AdobeCurve
+                fallback = RawRenderingEngine.Standard
             ),
             rawOutputUpscaleMode = RawOutputUpscaleMode.fromName(rawOutputUpscaleMode),
             rawToneMappingParameters = RawToneMappingParameters(
@@ -454,7 +458,7 @@ object GalleryMediaStore {
                 filmicBlackRelativeExposure = rawFilmicBlackRelativeExposure,
                 filmicWhiteRelativeExposure = rawFilmicWhiteRelativeExposure,
                 useProfileToneMap = rawProfileToneMap,
-                useOppoMasterToneMap = rawOppoMasterToneMap,
+                useFilmToneMap = rawFilmToneMap,
                 lumixPhotoStyle = LumixPhotoStyle.fromPersistedValue(rawLumixPhotoStyle),
                 canonPictureStyle = CanonPictureStyle.fromPersistedValue(rawCanonPictureStyle),
                 canonExposureCompensationEv = rawCanonExposureCompensationEv,
@@ -462,6 +466,7 @@ object GalleryMediaStore {
                 hncsColorMatchingEnabled = rawHncsColorMatchingEnabled,
                 canonUseR5ColorMatrix = rawCanonUseR5ColorMatrix,
                 leicaUseM9ColorMatrix = rawLeicaUseM9ColorMatrix,
+                oppoMasterVignetteEnabled = rawOppoMasterVignetteEnabled,
                 useGoogleLtm = isGoogleLtmMode,
                 useQualcommAdrc = isQualcommAdrcMode,
                 usePhotonHdr = !isGoogleLtmMode && !isQualcommAdrcMode &&

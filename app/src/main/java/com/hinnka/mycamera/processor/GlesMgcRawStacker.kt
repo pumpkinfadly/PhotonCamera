@@ -29,7 +29,7 @@ import kotlin.math.round
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
-internal enum class MgcRawProcessorPipeline {
+private enum class MgcRawProcessorPipeline {
     SPATIAL,
     SABRE,
 }
@@ -43,18 +43,8 @@ internal fun resolveFusionReferenceSignal(
     return fallbackSignal.takeIf { it.isFinite() && it >= 0f } ?: 0.18f
 }
 
-/**
- * Independent GLES MGC Spatial RAW merge pipeline.
- *
- * The stage order, constants and shader equations come from this APK's libgcastartup.so. The
- * recovered MGC parameter-generation equations are cross-checked against Google's published
- * kernel units and SNR tuning range. The Bayer output preserves the CFA lattice. The RGB output
- * executes MGC 9.7.047 V25's complete native-grid MergeRgbRaw16F16 AOT, including its internal
- * full-resolution green reconstruction. Sabre likewise completes fusion and ResolveSabre on
- * the native grid. Display scaling follows FinishRaw/GuidedUpsample in the RAW renderer.
- * MGC alignment, rejection, Bento admission and propagated-noise postprocessing remain authoritative.
- */
-internal class GlesMgcRawSpatialStacker(
+/** GLES RAW stacker with Sabre resolve on the native RAW grid. */
+internal class GlesMgcRawStacker(
     private val width: Int,
     private val height: Int,
     private val sourceBounds: Rect = Rect(0, 0, width, height),
@@ -67,17 +57,15 @@ internal class GlesMgcRawSpatialStacker(
     private val lensShading: FloatArray?,
     private val lensShadingWidth: Int,
     private val lensShadingHeight: Int,
-    private val outputMode: MgcSpatialOutputMode,
-    private val mergeMethod: MgcMergeMethod = when (outputMode) {
-        MgcSpatialOutputMode.BAYER -> MgcMergeMethod.SPATIAL_BAYER
-        MgcSpatialOutputMode.RGB -> MgcMergeMethod.SPATIAL_RGB
-    },
     private val useCurrentGlContext: Boolean,
     private val exportGpuLinearRgbSource: Boolean,
     private val gpuLinearRgbStorage: GpuLinearRgbStorage = GpuLinearRgbStorage.RGBA16UI,
-    private val processorPipeline: MgcRawProcessorPipeline = MgcRawProcessorPipeline.SPATIAL,
-    private val cameraWhite: FloatArray? = null,
 ) {
+    private val outputMode = MgcSpatialOutputMode.RGB
+    private val mergeMethod = MgcMergeMethod.SABRE
+    private val processorPipeline = MgcRawProcessorPipeline.SABRE
+    private val cameraWhite: FloatArray? = null
+
     private data class TextureLevel(
         val texture: Int,
         val width: Int,
@@ -453,8 +441,10 @@ internal class GlesMgcRawSpatialStacker(
     private var sabreCopyAlphaProgram = 0
     private var sabreDehomogenizeProgram = 0
     private var sabreResolveConvertProgram = 0
+    private var sabreResolveShortConvertProgram = 0
     private var sabreResolveGreenProgram = 0
     private var sabreResolveOutputProgram = 0
+    private var sabreResolveShortOutputProgram = 0
     private var sourceChromaHorizontalProgram = 0
     private var sourceChromaVerticalProgram = 0
     private var sourceChromaClassifyProgram = 0
@@ -493,10 +483,12 @@ internal class GlesMgcRawSpatialStacker(
     private var maxShaderStorageBlockBytes = 0L
     private var maxComputePackGroupsX = 0
     private var maxComputePackGroupsY = 0
-    private val pixelDifferenceKernel = gaussianKernel(
-        size = PIXEL_DIFFERENCE_KERNEL_SIZE,
-        sigma = PIXEL_DIFFERENCE_SMOOTH_SIGMA,
-    )
+    private val pixelDifferenceKernel by lazy {
+        gaussianKernel(
+            size = PIXEL_DIFFERENCE_KERNEL_SIZE,
+            sigma = PIXEL_DIFFERENCE_SMOOTH_SIGMA,
+        )
+    }
     private val usesV25SharpenTuning = imagingTuning.sharpen.v25Nodes != null
     private val requiresSpatialOutputNoise =
         MultiFrameConfig.ENABLE_MGC_SPATIAL_DEFAULT_DENOISE || usesV25SharpenTuning
@@ -508,12 +500,14 @@ internal class GlesMgcRawSpatialStacker(
             SABRE_ALIGN_MAX_TILE_SIZE
         },
     )
-    private val conservativeRgbFlowBounds = MgcSpatialRgbFlowBounds(
-        -alignmentPlan.maximumDisplacement,
-        -alignmentPlan.maximumDisplacement,
-        alignmentPlan.maximumDisplacement,
-        alignmentPlan.maximumDisplacement,
-    )
+    private val conservativeRgbFlowBounds by lazy {
+        MgcSpatialRgbFlowBounds(
+            -alignmentPlan.maximumDisplacement,
+            -alignmentPlan.maximumDisplacement,
+            alignmentPlan.maximumDisplacement,
+            alignmentPlan.maximumDisplacement,
+        )
+    }
 
     fun processFrames(frames: List<RawStackFrame>): RawStackResult? {
         if (frames.isNotEmpty()) {
@@ -525,10 +519,13 @@ internal class GlesMgcRawSpatialStacker(
                     }}",
             )
         }
-        if (processorPipeline == MgcRawProcessorPipeline.SABRE) {
-            if (RawMetadata.isQuadBayer(cfaPattern)) return processQuadBayerFrames(frames)
-            return processSabreFrames(frames)
-        }
+        if (RawMetadata.isQuadBayer(cfaPattern)) return processQuadBayerFrames(frames)
+        return processSabreFrames(frames)
+    }
+
+    // Retained for reference after retiring the Spatial fusion pipeline.
+    @Suppress("unused")
+    private fun processSpatialFrames(frames: List<RawStackFrame>): RawStackResult? {
         val images = frames.map { it.image }
         require(
             outputMode != MgcSpatialOutputMode.RGB ||
@@ -585,7 +582,7 @@ internal class GlesMgcRawSpatialStacker(
                 frame.role == RawBurstFrameRole.SHADOW_LONG
             }
             val programInitStartNs = System.nanoTime()
-            initPrograms(
+            initSpatialPrograms(
                 includeBentoAssessment = hasBentoCandidate,
                 includeReferenceHighlightMask = hasBentoCandidate || hasShadowLongFrame,
                 includeTemporalProcessing = hasAuxiliaryFrames,
@@ -970,7 +967,7 @@ internal class GlesMgcRawSpatialStacker(
                     check(ultrashortIndex >= 0) {
                         "Accepted Bento merge has no selected ultrashort frame"
                     }
-                    initBentoMergePrograms()
+                    initSpatialBentoMergePrograms()
                     val selectedLinearKernelMask = createTexture(
                         mergeWeightWidth,
                         mergeWeightHeight,
@@ -1003,7 +1000,7 @@ internal class GlesMgcRawSpatialStacker(
                 }
             }
 
-            if (bentoAccepted || hasShadowLongFrame) initBentoMergePrograms()
+            if (bentoAccepted || hasShadowLongFrame) initSpatialBentoMergePrograms()
             val bentoBaseWeight = if (bentoAccepted) {
                 createTexture(
                     mergeWeightWidth,
@@ -2036,119 +2033,130 @@ internal class GlesMgcRawSpatialStacker(
             )
             GlesGpuScheduler.yieldToUiRenderer()
 
-            for (index in 1 until frames.size) {
-                val transientTextureStart = textures.size
-                val frameStartNs = System.nanoTime()
-                val frame = frames[index]
-                val calibration = calibrations[index]
-                uploadRaw(frame.image, currentRaw, "Sabre frame $index")
-                frame.image.close()
-                renderSabreExtract(currentRaw, currentExtracted, extractedWidth, extractedHeight)
-                val noiseTexture = createSabreNoiseLut(referenceCalibration, calibration)
-                renderSabreGuideAndCovariance(
-                    extracted = currentExtracted,
-                    noiseTexture = noiseTexture,
-                    calibration = calibration,
-                    guide = currentGuide,
-                    covariance = currentCovariance,
-                    guideWidth = extractedWidth,
-                    guideHeight = extractedHeight,
-                    kernelParameters = sabreKernelParameters,
-                )
-                val currentGrayPyramid = buildGrayPyramid(currentRaw, calibration)
-                val alignment = alignPyramids(
-                    referenceGrayPyramid,
-                    currentGrayPyramid,
-                    referenceAlignmentProducts,
-                    frameIndex = index,
-                    finalTileSupport = MgcSabreAlignmentOffset.tileSupport(kernelTuning.referenceSnr),
-                )
-                val flow = createConvertedAlignment(alignment)
-                val unblockerWidth = ceilDiv(width, UNBLOCKER_FULLRES_TILE_SIZE * 2)
-                val unblockerHeight = ceilDiv(height, UNBLOCKER_FULLRES_TILE_SIZE * 2)
-                val unblocker = createTexture(
-                    unblockerWidth,
-                    unblockerHeight,
-                    GLES30.GL_R8,
-                    GLES30.GL_LINEAR,
-                )
-                renderUnblocker(
-                    currentRaw,
-                    calibration,
-                    unblocker,
-                    unblockerWidth,
-                    unblockerHeight,
-                )
-                val reverseWeight = createTexture(
-                    extractedWidth,
-                    extractedHeight,
-                    GLES30.GL_R8,
-                    GLES30.GL_LINEAR,
-                )
-                val pixelDifference = createTexture(
-                    extractedWidth,
-                    extractedHeight,
-                    GLES30.GL_R8,
-                    GLES30.GL_NEAREST,
-                )
-                renderSabreRejection(
-                    referenceGuide,
-                    currentGuide,
-                    flow,
-                    unblocker,
-                    noiseTexture,
-                    reverseWeight,
-                    pixelDifference,
-                    extractedWidth,
-                    extractedHeight,
-                )
-                val temporalWeight = createTexture(
-                    coverageWidth,
-                    coverageHeight,
-                    GLES30.GL_R8,
-                    GLES30.GL_LINEAR,
-                )
-                renderDilation(reverseWeight, temporalWeight)
-                val frameWeight = if (frame.role == RawBurstFrameRole.SHADOW_LONG) {
-                    renderSabreShadowWeight(
-                        currentRaw, flow, calibration, temporalWeight, referenceHighlightMask,
-                        coverageWidth, coverageHeight,
-                    )
-                } else {
-                    temporalWeight
+            val sabrePreUnpacker = RawBurstPreUnpacker(
+                images = if (frames.size > 1) frames.subList(1, frames.size).map { it.image } else emptyList(),
+                workerCount = 2,
+                initialWindowEnd = 4,
+            )
+            sabrePreUnpacker.use { preUnpacker ->
+                for (index in 1 until frames.size) {
+                    preUnpacker.advanceWindow((index - 1) + 4)
+                    val frameStartNs = System.nanoTime()
+                    val frame = frames[index]
+                    val calibration = calibrations[index]
+                    beginTemporalScratchFrame()
+                    try {
+                        uploadRaw(frame.image, currentRaw, "Sabre frame $index")
+                        frame.image.close()
+                        renderSabreExtract(currentRaw, currentExtracted, extractedWidth, extractedHeight)
+                        val noiseTexture = createSabreNoiseLut(referenceCalibration, calibration)
+                        renderSabreGuideAndCovariance(
+                            extracted = currentExtracted,
+                            noiseTexture = noiseTexture,
+                            calibration = calibration,
+                            guide = currentGuide,
+                            covariance = currentCovariance,
+                            guideWidth = extractedWidth,
+                            guideHeight = extractedHeight,
+                            kernelParameters = sabreKernelParameters,
+                        )
+                        val currentGrayPyramid = buildGrayPyramid(currentRaw, calibration)
+                        val alignment = alignPyramids(
+                            referenceGrayPyramid,
+                            currentGrayPyramid,
+                            referenceAlignmentProducts,
+                            frameIndex = index,
+                            finalTileSupport = MgcSabreAlignmentOffset.tileSupport(kernelTuning.referenceSnr),
+                        )
+                        val flow = createConvertedAlignment(alignment)
+                        val unblockerWidth = ceilDiv(width, UNBLOCKER_FULLRES_TILE_SIZE * 2)
+                        val unblockerHeight = ceilDiv(height, UNBLOCKER_FULLRES_TILE_SIZE * 2)
+                        val unblocker = createTexture(
+                            unblockerWidth,
+                            unblockerHeight,
+                            GLES30.GL_R8,
+                            GLES30.GL_LINEAR,
+                        )
+                        renderUnblocker(
+                            currentRaw,
+                            calibration,
+                            unblocker,
+                            unblockerWidth,
+                            unblockerHeight,
+                        )
+                        val reverseWeight = createTexture(
+                            extractedWidth,
+                            extractedHeight,
+                            GLES30.GL_R8,
+                            GLES30.GL_LINEAR,
+                        )
+                        val pixelDifference = createTexture(
+                            extractedWidth,
+                            extractedHeight,
+                            GLES30.GL_R8,
+                            GLES30.GL_NEAREST,
+                        )
+                        renderSabreRejection(
+                            referenceGuide,
+                            currentGuide,
+                            flow,
+                            unblocker,
+                            noiseTexture,
+                            reverseWeight,
+                            pixelDifference,
+                            extractedWidth,
+                            extractedHeight,
+                        )
+                        val temporalWeight = createTexture(
+                            coverageWidth,
+                            coverageHeight,
+                            GLES30.GL_R8,
+                            GLES30.GL_LINEAR,
+                        )
+                        renderDilation(reverseWeight, temporalWeight)
+                        val frameWeight = if (frame.role == RawBurstFrameRole.SHADOW_LONG) {
+                            renderSabreShadowWeight(
+                                currentRaw, flow, calibration, temporalWeight, referenceHighlightMask,
+                                coverageWidth, coverageHeight,
+                            )
+                        } else {
+                            temporalWeight
+                        }
+                        renderSabreCoverage(
+                            frameWeight,
+                            accumulatedCoverage,
+                            accumulatedNoiseMoments,
+                            coverageWidth,
+                            coverageHeight,
+                            accumulatedWeightScale,
+                            frameVariances[index],
+                            redX,
+                            redY,
+                        )
+                        renderSabreMerge(
+                            extracted = currentExtracted,
+                            flow = flow,
+                            covariance = currentCovariance,
+                            weight = frameWeight,
+                            calibration = calibration,
+                            accumulatedColor = accumulatedColor,
+                            accumulatedWeightsGb = accumulatedWeightsGb,
+                            extractedWidth = extractedWidth,
+                            extractedHeight = extractedHeight,
+                            useFrameWeight = true,
+                            kernelParameters = sabreKernelParameters,
+                        )
+                        PLog.i(
+                            SABRE_TAG,
+                            "MGC Sabre frame=$index/${frames.lastIndex} number=${frame.frameNumber} " +
+                                "role=${frame.role} exposureScale=${calibration.inputGain} " +
+                                "submit=${elapsedMs(frameStartNs)}ms",
+                        )
+                    } finally {
+                        endTemporalScratchFrame()
+                    }
+                    GlesGpuScheduler.yieldToUiRenderer()
                 }
-                renderSabreCoverage(
-                    frameWeight,
-                    accumulatedCoverage,
-                    accumulatedNoiseMoments,
-                    coverageWidth,
-                    coverageHeight,
-                    accumulatedWeightScale,
-                    frameVariances[index],
-                    redX,
-                    redY,
-                )
-                renderSabreMerge(
-                    extracted = currentExtracted,
-                    flow = flow,
-                    covariance = currentCovariance,
-                    weight = frameWeight,
-                    calibration = calibration,
-                    accumulatedColor = accumulatedColor,
-                    accumulatedWeightsGb = accumulatedWeightsGb,
-                    extractedWidth = extractedWidth,
-                    extractedHeight = extractedHeight,
-                    useFrameWeight = true,
-                    kernelParameters = sabreKernelParameters,
-                )
-                PLog.i(
-                    SABRE_TAG,
-                    "MGC Sabre frame=$index/${frames.lastIndex} number=${frame.frameNumber} " +
-                    "role=${frame.role} exposureScale=${calibration.inputGain} " +
-                    "submit=${elapsedMs(frameStartNs)}ms",
-                )
-                releaseTexturesFrom(transientTextureStart)
-                GlesGpuScheduler.yieldToUiRenderer()
             }
 
             val mergedNoiseModel = MgcSabreMergedNoiseModel.merge(
@@ -2222,7 +2230,7 @@ internal class GlesMgcRawSpatialStacker(
             }
             val resolveStartNs = System.nanoTime()
             val sabreMaxShadedHeadroom = if (acceptedShort != null) {
-                max(1f, calculationWhiteBalance.max() * maxLensShadingGain())
+                maxLensShadingGain()
             } else {
                 1f
             }
@@ -2238,8 +2246,9 @@ internal class GlesMgcRawSpatialStacker(
                 maxShadedValue = sabreMaxShadedHeadroom,
             )
             val resolvedRgb = if (acceptedShort != null) {
-                // Resolve both branches into the shared ultrashort domain without premature
-                // shading/WB clamping so they agree identically across the unclipped overlap.
+                // Demosaic the single ultrashort frame on its native unwarped CFA grid with the
+                // same neutral-white ceiling as the reference branch, then warp RGB by Bento flow
+                // inside bracketComposite to avoid single-frame Bayer-phase chromatic fringing.
                 releaseSabrePhaseTextures(
                     "reference resolve", referenceRgb, lensShadingTexture,
                     acceptedShort.raw, acceptedShort.flow.texture, acceptedShort.weight,
@@ -2250,13 +2259,20 @@ internal class GlesMgcRawSpatialStacker(
                     demosaicWhiteLevel = demosaicWhiteLevel,
                     maxShadedValue = sabreMaxShadedHeadroom,
                 )
-                releaseSabrePhaseTextures("ultrashort resolve", referenceRgb, shortRgb, acceptedShort.weight)
+                releaseSabrePhaseTextures(
+                    "ultrashort resolve",
+                    referenceRgb,
+                    shortRgb,
+                    acceptedShort.weight,
+                    acceptedShort.flow.texture,
+                )
                 outputAssembler.initStorage(listOf(fullOutputTile))
                 outputAssembler.normalizationTargetTexture().also { output ->
                     renderSabreBracketComposite(
                         referenceRgb = referenceRgb,
                         ultrashortRgb = shortRgb,
                         ultrashortWeight = acceptedShort.weight,
+                        shortFlow = acceptedShort.flow,
                         output = output,
                     )
                 }
@@ -3354,51 +3370,74 @@ internal class GlesMgcRawSpatialStacker(
         demosaicWhiteLevel: Int,
         maxShadedValue: Float = 1f,
     ): Int {
-        val transientTextureStart = textures.size
-        val extractedWidth = width / 2
-        val extractedHeight = height / 2
-        val extracted = createTexture(extractedWidth, extractedHeight, GLES30.GL_RGBA16F, GLES30.GL_NEAREST)
-        val guide = createTexture(extractedWidth, extractedHeight, GLES30.GL_RGBA16F, GLES30.GL_LINEAR)
-        val covariance = createTexture(extractedWidth, extractedHeight, GLES30.GL_RGB10_A2, GLES30.GL_LINEAR)
-        val accumulatedColor = createTexture(width, height, GLES30.GL_RGBA16F, GLES30.GL_NEAREST)
-        val accumulatedWeights = createTexture(width, height, GLES30.GL_RG16F, GLES30.GL_NEAREST)
-        val identity = createIdentityWeightTexture()
-        val kernelParameters = MgcSabreKernel.build(short.snr, frameCount = 1, tuning = imagingTuning.sabreKernel)
-        renderSabreExtract(short.raw, extracted, extractedWidth, extractedHeight)
-        val noise = createSabreNoiseLut(short.calibration, short.calibration)
-        renderSabreGuideAndCovariance(
-            extracted, noise, short.calibration, guide, covariance, extractedWidth, extractedHeight, kernelParameters,
-        )
-        clearRgbAccumulators(accumulatedColor, accumulatedWeights, width, height)
-        renderSabreMerge(
-            extracted = extracted,
-            flow = short.flow,
-            covariance = covariance,
-            weight = identity,
-            calibration = short.calibration,
-            accumulatedColor = accumulatedColor,
-            accumulatedWeightsGb = accumulatedWeights,
-            extractedWidth = extractedWidth,
-            extractedHeight = extractedHeight,
-            useFrameWeight = false,
-            kernelParameters = kernelParameters,
-        )
-        renderSabreDehomogenize(accumulatedColor, accumulatedWeights, identity, alphaScale = 0f, alphaBias = 1f)
-        detachRenderTargets()
-        releaseTexturesFromExcept(transientTextureStart, intArrayOf(accumulatedColor))
-        val parameters = short.resolveParameters
-        return createTexture(width, height, GLES30.GL_RGBA16UI, GLES30.GL_NEAREST).also { output ->
-            renderSabreResolve(
-                accumulatedColor = accumulatedColor,
-                lensShadingTexture = lensShadingTexture,
-                output = output,
-                demosaicBlendScale = parameters.demosaicBlendScale,
-                demosaicBlendBias = parameters.demosaicBlendBias,
-                demosaicQuantizationScale = demosaicWhiteLevel * parameters.demosaicExposureRatio,
-                outputExposureScale = 1f,
-                maxShadedValue = maxShadedValue,
+        require(maxShadedValue.isFinite() && maxShadedValue >= 1f)
+        if (sabreResolveShortConvertProgram == 0) {
+            sabreResolveShortConvertProgram = linkProgram(
+                GlesMgcSabreResolveShaders.convertShortRawToInt,
+                "mgc_sabre_resolve_short_convert_to_int",
             )
         }
+        if (sabreResolveShortOutputProgram == 0) {
+            sabreResolveShortOutputProgram = linkProgram(
+                GlesMgcSabreResolveShaders.resolveShortOutput,
+                "mgc_sabre_resolve_short_output",
+            )
+        }
+        val demosaicQuantizationScale = demosaicWhiteLevel * short.resolveParameters.demosaicExposureRatio
+        val effectiveQuantizationScale = if (maxShadedValue > 1f) {
+            minOf(demosaicQuantizationScale, Short.MAX_VALUE.toFloat() / maxShadedValue)
+        } else {
+            demosaicQuantizationScale
+        }
+        val (redX, redY) = sabreResolveRedSite()
+        val padding = GlesMgcGreenDemosaicShaders.PLANE_PADDING
+        val planeWidth = width + 2 * padding
+        val planeHeight = height + 2 * padding
+        val transientTextureStart = textures.size
+        val output = createTexture(width, height, GLES30.GL_RGBA16F, GLES30.GL_LINEAR)
+        val converted = createTexture(planeWidth, planeHeight, GLES30.GL_R16I, GLES30.GL_NEAREST)
+        val green = createTexture(planeWidth, planeHeight, GLES30.GL_R16I, GLES30.GL_NEAREST)
+        val wbR = calculationWhiteBalance[0]
+        val wbB = calculationWhiteBalance[3]
+        val gains = cameraDomainScale
+
+        GLES30.glUseProgram(sabreResolveShortConvertProgram)
+        bindTexture(sabreResolveShortConvertProgram, "uRaw", 0, short.raw)
+        bindTexture(sabreResolveShortConvertProgram, "uLensShading", 1, lensShadingTexture)
+        uniform2i(sabreResolveShortConvertProgram, "uImageSize", width, height)
+        uniform2i(sabreResolveShortConvertProgram, "uRedSite", redX, redY)
+        uniform4fv(sabreResolveShortConvertProgram, "uRawGains", short.calibration.gains)
+        uniform4fv(sabreResolveShortConvertProgram, "uRawBlackTerms", short.calibration.blackTerms)
+        uniform1f(sabreResolveShortConvertProgram, "uQuantizationScale", effectiveQuantizationScale)
+        uniform1f(sabreResolveShortConvertProgram, "uMaxShadedValue", maxShadedValue)
+        uniform3f(sabreResolveShortConvertProgram, "uWhiteBalance", wbR, 1f, wbB)
+        draw(sabreResolveShortConvertProgram, planeWidth, planeHeight, intArrayOf(converted))
+
+        GLES30.glUseProgram(sabreResolveGreenProgram)
+        bindTexture(sabreResolveGreenProgram, "uBalanced", 0, converted)
+        uniform2i(sabreResolveGreenProgram, "uPlaneSize", planeWidth, planeHeight)
+        draw(sabreResolveGreenProgram, planeWidth, planeHeight, intArrayOf(green))
+
+        GLES30.glUseProgram(sabreResolveShortOutputProgram)
+        bindTexture(sabreResolveShortOutputProgram, "uConverted", 0, converted)
+        bindTexture(sabreResolveShortOutputProgram, "uGreen", 1, green)
+        bindTexture(sabreResolveShortOutputProgram, "uLensShading", 2, lensShadingTexture)
+        uniform2i(sabreResolveShortOutputProgram, "uImageSize", width, height)
+        uniform2i(sabreResolveShortOutputProgram, "uPlaneSize", planeWidth, planeHeight)
+        uniform2i(sabreResolveShortOutputProgram, "uRedSite", redX, redY)
+        uniform1f(
+            sabreResolveShortOutputProgram,
+            "uInverseQuantizationScale",
+            1f / effectiveQuantizationScale,
+        )
+        uniform1f(sabreResolveShortOutputProgram, "uMaxShadedValue", maxShadedValue)
+        uniform3f(sabreResolveShortOutputProgram, "uWhiteBalance", wbR, 1f, wbB)
+        uniform3f(sabreResolveShortOutputProgram, "uFinalGains", gains[0], gains[1], gains[2])
+        draw(sabreResolveShortOutputProgram, width, height, intArrayOf(output))
+        detachRenderTargets()
+        releaseTexturesFromExcept(transientTextureStart, intArrayOf(output))
+        checkGlError("MGC Sabre Ultrashort Native Resolve")
+        return output
     }
 
     private fun renderSabreDehomogenize(
@@ -3462,17 +3501,6 @@ internal class GlesMgcRawSpatialStacker(
         return maximum
     }
 
-    private fun sabreCameraWhite(): FloatArray {
-        val provided = cameraWhite
-        if (provided != null && provided.size == 3 &&
-            provided.all { it.isFinite() && it > 0f && it <= 1f }
-        ) {
-            return provided
-        }
-        val peak = cameraDomainScale.max().coerceAtLeast(1e-5f)
-        return FloatArray(3) { (cameraDomainScale[it] / peak).coerceIn(1e-4f, 1f) }
-    }
-
     private fun renderSabreResolve(
         accumulatedColor: Int,
         lensShadingTexture: Int,
@@ -3500,6 +3528,8 @@ internal class GlesMgcRawSpatialStacker(
         val converted = createTexture(planeWidth, planeHeight, GLES30.GL_R16I, GLES30.GL_NEAREST)
         val green = createTexture(planeWidth, planeHeight, GLES30.GL_R16I, GLES30.GL_NEAREST)
 
+        val wbR = calculationWhiteBalance[0]
+        val wbB = calculationWhiteBalance[3]
         GLES30.glUseProgram(sabreResolveConvertProgram)
         bindTexture(sabreResolveConvertProgram, "uAccumulated", 0, accumulatedColor)
         bindTexture(sabreResolveConvertProgram, "uLensShading", 1, lensShadingTexture)
@@ -3511,6 +3541,7 @@ internal class GlesMgcRawSpatialStacker(
             effectiveQuantizationScale,
         )
         uniform1f(sabreResolveConvertProgram, "uMaxShadedValue", maxShadedValue)
+        uniform3f(sabreResolveConvertProgram, "uWhiteBalance", wbR, 1f, wbB)
         draw(sabreResolveConvertProgram, planeWidth, planeHeight, intArrayOf(converted))
 
         // Sabre already combined both green phases in its spatial kernel. A second diagonal
@@ -3522,7 +3553,6 @@ internal class GlesMgcRawSpatialStacker(
 
         val program = sabreResolveOutputProgram
         val gains = cameraDomainScale
-        val resolvedCameraWhite = sabreCameraWhite()
         GLES30.glUseProgram(program)
         bindTexture(program, "uAccumulated", 0, accumulatedColor)
         bindTexture(program, "uConverted", 1, converted)
@@ -3536,14 +3566,8 @@ internal class GlesMgcRawSpatialStacker(
         uniform1f(program, "uInverseQuantizationScale", 1f / effectiveQuantizationScale)
         uniform1f(program, "uMaxShadedValue", maxShadedValue)
         uniform1f(program, "uOutputExposureScale", outputExposureScale)
+        uniform3f(program, "uWhiteBalance", wbR, 1f, wbB)
         uniform3f(program, "uFinalGains", gains[0], gains[1], gains[2])
-        uniform3f(
-            program,
-            "uCameraWhite",
-            resolvedCameraWhite[0],
-            resolvedCameraWhite[1],
-            resolvedCameraWhite[2],
-        )
         draw(program, width, height, intArrayOf(output))
         checkGlError("MGC Sabre Resolve")
     }
@@ -3552,27 +3576,33 @@ internal class GlesMgcRawSpatialStacker(
         referenceRgb: Int,
         ultrashortRgb: Int,
         ultrashortWeight: Int,
+        shortFlow: ConvertedAlignment,
         output: Int,
     ) {
         require(output != referenceRgb && output != ultrashortRgb && referenceRgb != ultrashortRgb)
         val limit = IntArray(1)
         GLES30.glGetIntegerv(GLES31.GL_MAX_IMAGE_UNITS, limit, 0)
-        check(limit[0] >= 3) { "MGC Sabre bracket composite requires three image units" }
+        check(limit[0] >= 2) { "MGC Sabre bracket composite requires two image units" }
         GLES30.glGetIntegerv(GLES31.GL_MAX_COMPUTE_IMAGE_UNIFORMS, limit, 0)
-        check(limit[0] >= 3) { "MGC Sabre bracket composite requires three compute image uniforms" }
+        check(limit[0] >= 2) { "MGC Sabre bracket composite requires two compute image uniforms" }
         val program = linkComputeProgram(
             GlesMgcSabreResolveShaders.bracketComposite,
             "mgc_sabre_bracket_composite",
         )
         val (redX, redY) = sabreResolveRedSite()
-        val imageTextures = intArrayOf(referenceRgb, ultrashortRgb, output)
-        val imageAccess = intArrayOf(GLES31.GL_READ_ONLY, GLES31.GL_READ_ONLY, GLES31.GL_WRITE_ONLY)
+        val imageTextures = intArrayOf(referenceRgb, output)
+        val imageAccess = intArrayOf(GLES31.GL_READ_ONLY, GLES31.GL_WRITE_ONLY)
         GLES31.glUseProgram(program)
-        bindTexture(program, "uUltrashortWeight", 0, ultrashortWeight)
+        bindTexture(program, "uUltrashortRgb", 0, ultrashortRgb)
+        bindTexture(program, "uUltrashortWeight", 1, ultrashortWeight)
+        bindTexture(program, "uFlow", 2, shortFlow.texture)
+        uniformFlowScaleOffset(program, shortFlow)
         uniform2i(program, "uImageSize", width, height)
         uniform2i(program, "uRedSite", redX, redY)
         GLES31.glMemoryBarrier(
-            GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT or GLES31.GL_TEXTURE_FETCH_BARRIER_BIT,
+            GLES31.GL_FRAMEBUFFER_BARRIER_BIT or
+                GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT or
+                GLES31.GL_TEXTURE_FETCH_BARRIER_BIT,
         )
         try {
             imageTextures.forEachIndexed { unit, texture ->
@@ -3673,10 +3703,10 @@ internal class GlesMgcRawSpatialStacker(
             GlesMgcRawSabreShaders.baseFrameReferenceColor,
             "mgc_sabre_base_frame_reference_color",
         )
-        initSabreAlignmentPrograms(GlesMgcRawSpatialShaders.rawToGray, "mgc_sabre")
-        unblockerProgram = linkProgram(GlesMgcRawSpatialShaders.unblocker, "mgc_sabre_unblocker")
+        initSabreAlignmentPrograms(GlesMgcFusionSharedShaders.rawToGray, "mgc_sabre")
+        unblockerProgram = linkProgram(GlesMgcFusionSharedShaders.unblocker, "mgc_sabre_unblocker")
         unblockerBlurProgram = linkProgram(
-            GlesMgcRawSpatialShaders.unblockerBlur,
+            GlesMgcFusionSharedShaders.unblockerBlur,
             "mgc_sabre_unblocker_blur",
         )
         rejectionProgram = linkProgram(
@@ -3684,7 +3714,7 @@ internal class GlesMgcRawSpatialStacker(
             "mgc_sabre_rejection",
         )
         dilationProgram = linkProgram(
-            GlesMgcRawSpatialShaders.dilateRejection,
+            GlesMgcFusionSharedShaders.dilateRejection,
             "mgc_sabre_dilate_rejection",
         )
         sabreMergeProgram = linkProgram(GlesMgcRawSabreShaders.merge, "mgc_sabre_merge")
@@ -3720,7 +3750,7 @@ internal class GlesMgcRawSpatialStacker(
         if (exportGpuLinearRgbSource && gpuLinearRgbStorage == GpuLinearRgbStorage.RGBA16F
         ) {
             copyRgb16ToFloatProgram = linkComputeProgram(
-                GlesMgcRawSpatialShaders.copyRgb16ToFloat,
+                GlesMgcFusionSharedShaders.copyRgb16ToFloat,
                 "mgc_sabre_rgb16_to_rgba16f",
             )
         }
@@ -3737,19 +3767,19 @@ internal class GlesMgcRawSpatialStacker(
     private fun initSabreAlignmentPrograms(guideShader: String, prefix: String) {
         rawToGrayProgram = linkProgram(guideShader, "${prefix}_raw_to_gray")
         downsampleProgram = linkProgram(
-            GlesMgcRawSpatialShaders.grayDownsample, "${prefix}_gray_downsample",
+            GlesMgcFusionSharedShaders.grayDownsample, "${prefix}_gray_downsample",
         )
         downsample4Program = linkProgram(
-            GlesMgcRawSpatialShaders.grayDownsample4, "${prefix}_gray_downsample_4x",
+            GlesMgcFusionSharedShaders.grayDownsample4, "${prefix}_gray_downsample_4x",
         )
         alignmentGradientProductsProgram = linkProgram(
-            GlesMgcRawSpatialShaders.alignmentGradientProducts,
+            GlesMgcFusionSharedShaders.alignmentGradientProducts,
             "${prefix}_alignment_gradient_products",
         )
         upsampleAlignmentProgram = initMergeUpsampleAlignment()
         initBlockLucasKanade("${prefix}_block_lucas_kanade")
         convertAlignmentProgram = linkProgram(
-            GlesMgcRawSpatialShaders.convertAlignment, "${prefix}_convert_alignment",
+            GlesMgcFusionSharedShaders.convertAlignment, "${prefix}_convert_alignment",
         )
     }
 
@@ -3758,9 +3788,9 @@ internal class GlesMgcRawSpatialStacker(
         // fragment per tile with the same sampling and solve functions.
         blockLucasKanadeUsesCompute = supportsComputePrograms
         blockLucasKanadeProgram = if (blockLucasKanadeUsesCompute) {
-            linkComputeProgram(GlesMgcRawSpatialShaders.blockLucasKanadeCompute, "${name}_compute")
+            linkComputeProgram(GlesMgcFusionSharedShaders.blockLucasKanadeCompute, "${name}_compute")
         } else {
-            linkProgram(GlesMgcRawSpatialShaders.blockLucasKanade, name)
+            linkProgram(GlesMgcFusionSharedShaders.blockLucasKanade, name)
         }
         DngCaptureDiagnostics.put(
             "merge.lkDispatch",
@@ -3769,30 +3799,25 @@ internal class GlesMgcRawSpatialStacker(
     }
 
     private fun initMergeUpsampleAlignment(): Int {
-        if (processorPipeline == MgcRawProcessorPipeline.SPATIAL) {
-            medianAlignmentProgram = linkProgram(
-                GlesMgcRawSpatialShaders.medianAlignment, "mgc_median_alignment",
-            )
-        }
         if (supportsComputePrograms) {
             val reduction = GlesSpatialGlobalAlignment(cpuCompatibleMean = true)
             try {
                 reduction.init()
                 val program = linkProgram(
-                    GlesMgcRawSpatialShaders.rawUpsampleAlignment,
+                    GlesMgcFusionSharedShaders.rawUpsampleAlignment,
                     "mgc_upsample_alignment_gpu_candidate",
                 )
                 globalAlignment = reduction
                 return program
             } catch (error: Exception) {
                 reduction.release()
-                PLog.w(TAG, "Spatial GPU global alignment unavailable; using CPU histogram: $error")
+                PLog.w(TAG, "GPU global alignment unavailable; using CPU histogram: $error")
             }
         }
-        return linkProgram(GlesMgcRawSpatialShaders.upsampleAlignment, "mgc_upsample_alignment")
+        return linkProgram(GlesMgcFusionSharedShaders.upsampleAlignment, "mgc_upsample_alignment")
     }
 
-    private fun initPrograms(
+    private fun initSpatialPrograms(
         includeBentoAssessment: Boolean,
         includeReferenceHighlightMask: Boolean = includeBentoAssessment,
         includeTemporalProcessing: Boolean = true,
@@ -3817,6 +3842,9 @@ internal class GlesMgcRawSpatialStacker(
             alignmentGradientProductsProgram = linkProgram(
                 GlesMgcRawSpatialShaders.alignmentGradientProducts,
                 "mgc_alignment_gradient_products",
+            )
+            medianAlignmentProgram = linkProgram(
+                GlesMgcRawSpatialShaders.medianAlignment, "mgc_median_alignment",
             )
             upsampleAlignmentProgram = initMergeUpsampleAlignment()
             initBlockLucasKanade("mgc_block_lucas_kanade")
@@ -3955,7 +3983,7 @@ internal class GlesMgcRawSpatialStacker(
 
     private fun initNoiseStrengthPackProgram() {
         noiseStrengthPackProgram = linkProgram(
-            GlesMgcSpatialNoiseReductionShaders.packStrength, "mgc_noise_strength_pack",
+            GlesMgcRawSabreShaders.packNoiseStrength, "mgc_noise_strength_pack",
         )
     }
 
@@ -3973,7 +4001,7 @@ internal class GlesMgcRawSpatialStacker(
                     width: Int,
                     height: Int,
                     label: String,
-                ): Int = this@GlesMgcRawSpatialStacker.createTexture(
+                ): Int = this@GlesMgcRawStacker.createTexture(
                     textureWidth = width,
                     textureHeight = height,
                     internalFormat = GLES30.GL_RGBA16UI,
@@ -3981,16 +4009,16 @@ internal class GlesMgcRawSpatialStacker(
                 )
 
                 override fun deleteTexture(texture: Int, label: String) {
-                    this@GlesMgcRawSpatialStacker.detachRenderTargets()
-                    this@GlesMgcRawSpatialStacker.releaseOwnedTexture(texture, label)
+                    this@GlesMgcRawStacker.detachRenderTargets()
+                    this@GlesMgcRawStacker.releaseOwnedTexture(texture, label)
                 }
 
                 override fun transferTextureOwnership(texture: Int, label: String) {
-                    this@GlesMgcRawSpatialStacker.transferOwnedTexture(texture, label)
+                    this@GlesMgcRawStacker.transferOwnedTexture(texture, label)
                 }
 
                 override fun checkGlError(label: String) {
-                    this@GlesMgcRawSpatialStacker.checkGlError(label)
+                    this@GlesMgcRawStacker.checkGlError(label)
                 }
 
                 override fun yieldToUiRenderer() {
@@ -4005,29 +4033,29 @@ internal class GlesMgcRawSpatialStacker(
         includeReferenceHighlightMask: Boolean,
     ) {
         if (includeReferenceHighlightMask && guideProgram == 0) {
-            guideProgram = linkProgram(GlesMgcRawSpatialShaders.guide, "mgc_bento_linear_guide")
+            guideProgram = linkProgram(GlesMgcFusionSharedShaders.guide, "mgc_bento_linear_guide")
         }
         if (includeBentoAssessment) {
             bentoContinuousMaskProgram = linkProgram(
-                GlesMgcRawSpatialShaders.bentoContinuousHighlightMask,
+                GlesMgcFusionSharedShaders.bentoContinuousHighlightMask,
                 "mgc_bento_continuous_mask",
             )
             bentoFeatherMaskProgram = linkProgram(
-                GlesMgcRawSpatialShaders.bentoFeatherMask,
+                GlesMgcFusionSharedShaders.bentoFeatherMask,
                 "mgc_bento_feather_mask",
             )
             bentoAdjustProgram = linkProgram(
-                GlesMgcRawSpatialShaders.bentoAdjustHighlightMask,
+                GlesMgcFusionSharedShaders.bentoAdjustHighlightMask,
                 "mgc_bento_adjust_mask",
             )
             bentoCollarSupportProgram = linkProgram(
-                GlesMgcRawSpatialShaders.bentoCollarSupport,
+                GlesMgcFusionSharedShaders.bentoCollarSupport,
                 "mgc_bento_collar_support",
             )
             if (supportsComputeReadback) {
                 runCatching {
                     bentoHighlightCountProgram = linkComputeProgram(
-                        GlesMgcRawSpatialShaders.bentoCountHighlightMask,
+                        GlesMgcFusionSharedShaders.bentoCountHighlightMask,
                         "mgc_bento_count_highlight_mask",
                     )
                 }.onFailure { error ->
@@ -4042,11 +4070,11 @@ internal class GlesMgcRawSpatialStacker(
         }
         if (includeReferenceHighlightMask) {
             bentoHighlightProgram = linkProgram(
-                GlesMgcRawSpatialShaders.bentoGenerateHighlightMask,
+                GlesMgcFusionSharedShaders.bentoGenerateHighlightMask,
                 "mgc_bento_highlight_mask",
             )
             alignedRawClippingMaskProgram = linkProgram(
-                GlesMgcRawSpatialShaders.alignedRawClippingMask,
+                GlesMgcFusionSharedShaders.alignedRawClippingMask,
                 "mgc_aligned_raw_clipping_mask",
             )
         }
@@ -4055,11 +4083,15 @@ internal class GlesMgcRawSpatialStacker(
     private fun initBentoMergePrograms() {
         if (bentoRewriteWeightProgram == 0) {
             bentoRewriteWeightProgram = linkProgram(
-                GlesMgcRawSpatialShaders.bentoRewriteWeight,
+                GlesMgcFusionSharedShaders.bentoRewriteWeight,
                 "mgc_bento_rewrite_weight",
             )
         }
-        if (processorPipeline == MgcRawProcessorPipeline.SPATIAL && linearKernelMaskProgram == 0) {
+    }
+
+    private fun initSpatialBentoMergePrograms() {
+        initBentoMergePrograms()
+        if (linearKernelMaskProgram == 0) {
             linearKernelMaskProgram = linkProgram(
                 GlesMgcRawSpatialShaders.updateLinearKernelMask,
                 "mgc_bento_linear_kernel_mask",
@@ -5982,12 +6014,21 @@ internal class GlesMgcRawSpatialStacker(
         val phaseInvRanges = FloatArray(4) { phase ->
             1f / max(sensorWhiteLevel - phaseBlackLevels[phase], 1f)
         }
+        val minWhiteBalance = minOf(
+            calculationWhiteBalance[0],
+            1f,
+            calculationWhiteBalance[3],
+        ).coerceAtLeast(1e-5f)
+        val phaseWbScales = FloatArray(4) { phase ->
+            calculationWhiteBalance[canonicalChannelAtPhase(phase)] / minWhiteBalance
+        }
         GLES30.glUseProgram(bentoContinuousMaskProgram)
         bindTexture(bentoContinuousMaskProgram, "uRaw", 0, referenceRaw)
         uniform2i(bentoContinuousMaskProgram, "uRawSize", width, height)
         uniform2i(bentoContinuousMaskProgram, "uGuideSize", guideWidth, guideHeight)
         uniform4fv(bentoContinuousMaskProgram, "uPhaseBlackLevels", phaseBlackLevels)
         uniform4fv(bentoContinuousMaskProgram, "uPhaseInvRanges", phaseInvRanges)
+        uniform4fv(bentoContinuousMaskProgram, "uPhaseWbScales", phaseWbScales)
         uniform1f(bentoContinuousMaskProgram, "uRampLow", BENTO_BLEND_RAMP_LOW)
         uniform1f(bentoContinuousMaskProgram, "uRampHigh", BENTO_BLEND_RAMP_HIGH)
         uniform1f(bentoContinuousMaskProgram, "uCoreLow", BENTO_CORE_RAMP_LOW)
@@ -7748,7 +7789,6 @@ internal class GlesMgcRawSpatialStacker(
                 uniform1i(program, "uFirstFrame", if (step == 0) 1 else 0)
                 uniform1i(program, "uBlendUltrashort", if (isDecoupledShort) 1 else 0)
                 uniform3f(program, "uCameraWhite", cameraWhite[0], cameraWhite[1], cameraWhite[2])
-                uniform1f(program, "uReferenceWhite", referenceWhite)
                 sums.forEachIndexed { unit, texture ->
                     GLES31.glBindImageTexture(
                         unit,
@@ -7823,7 +7863,7 @@ internal class GlesMgcRawSpatialStacker(
         imageHeight: Int = outputHeight,
     ) {
         check(copyRgb16ToFloatProgram != 0) {
-            "MGC Spatial RGB16-to-float program is not initialized"
+            "MGC RGB16-to-float program is not initialized"
         }
         GLES31.glUseProgram(copyRgb16ToFloatProgram)
         uniform2i(copyRgb16ToFloatProgram, "uImageSize", imageWidth, imageHeight)
@@ -7869,7 +7909,7 @@ internal class GlesMgcRawSpatialStacker(
             GLES31.GL_WRITE_ONLY,
             GLES30.GL_RGBA16F,
         )
-        checkGlError("MGC Spatial RGB RGBA16F handoff")
+        checkGlError("MGC RGB RGBA16F handoff")
     }
 
     private fun readRgbTile(
@@ -8555,6 +8595,9 @@ internal class GlesMgcRawSpatialStacker(
     }
 
     private fun releaseSabrePhaseTextures(phase: String, vararg retainedTextures: Int) {
+        check(activeSequentialScratchTextures == null) {
+            "Sabre phase textures cannot be released during an active scratch frame"
+        }
         val retained = retainedTextures.toHashSet()
         check(textures.containsAll(retained)) { "MGC Sabre $phase output texture is not owned" }
         detachRenderTargets()
@@ -8568,6 +8611,7 @@ internal class GlesMgcRawSpatialStacker(
                 textureSpecs.remove(texture)
             }
         }
+        temporalScratchTextures.clearTracking()
         checkGlError("release MGC Sabre $phase texture arena")
         PLog.i(
             SABRE_TAG,
@@ -9031,7 +9075,7 @@ internal class GlesMgcRawSpatialStacker(
         }
         val version = GLES30.glGetString(GLES30.GL_VERSION).orEmpty()
         check(version.contains("OpenGL ES 3.")) {
-            "MGC Spatial merge requires GLES3, got: $version"
+            "MGC RAW stacker requires GLES3, got: $version"
         }
         maxShaderStorageBlockBytes = 0L
         maxComputePackGroupsX = 0
@@ -9091,7 +9135,7 @@ internal class GlesMgcRawSpatialStacker(
         }
         PLog.i(
             TAG,
-            "MGC Spatial GL vendor=${GLES30.glGetString(GLES30.GL_VENDOR).orEmpty()} " +
+            "MGC RAW stacker GL vendor=${GLES30.glGetString(GLES30.GL_VENDOR).orEmpty()} " +
             "renderer=${GLES30.glGetString(GLES30.GL_RENDERER).orEmpty()} version=$version " +
                 "floatSamplerPrecision=highp " +
                 "strengthSsboMax=$maxShaderStorageBlockBytes " +
@@ -9226,7 +9270,7 @@ internal class GlesMgcRawSpatialStacker(
             return FloatArray(size) { index -> (values[index] / sum).toFloat() }
         }
 
-        const val TAG = "GlesMgcRawSpatial"
+        const val TAG = "GlesMgcRawStacker"
         const val SABRE_TAG = "GlesMgcRawSabre"
         const val QUAD_MIN_EXPOSURE_GAIN = 0.70710677f
         const val QUAD_MAX_EXPOSURE_GAIN = 1.4142135f

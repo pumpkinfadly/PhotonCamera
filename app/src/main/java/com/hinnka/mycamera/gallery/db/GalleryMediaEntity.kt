@@ -58,6 +58,7 @@ data class GalleryMediaEntity(
     val rawWhitePointCorrection: Float?,
     val rawLensShadingCorrectionEnabled: Boolean?,
     val rawDcpId: String?,
+    val rawCalibrationDcpId: String? = null,
     val rawEmbeddedDngProfileId: String? = null,
     val rawHncsProfileId: String? = null,
     val rawHncsRenderIntent: String = "standard",
@@ -80,6 +81,8 @@ data class GalleryMediaEntity(
     val rawCanonUseR5ColorMatrix: Boolean = false,
     @ColumnInfo(defaultValue = "0")
     val rawLeicaUseM9ColorMatrix: Boolean = false,
+    @ColumnInfo(defaultValue = "1")
+    val rawOppoMasterVignetteEnabled: Boolean = true,
     val rawAgxBlackRelativeExposure: Float,
     val rawAgxWhiteRelativeExposure: Float,
     val rawAgxToe: Float,
@@ -91,6 +94,8 @@ data class GalleryMediaEntity(
     @ColumnInfo(defaultValue = "1")
     val rawProfileToneMap: Boolean,
     val rawOppoMasterToneMap: Boolean,
+    @ColumnInfo(defaultValue = "0")
+    val rawFilmToneMap: Boolean = false,
     @ColumnInfo(name = "rawPhotonPgtmToneMap")
     val rawPhotonHdr: Boolean,
     val rawAppleProRawToneMap: Boolean,

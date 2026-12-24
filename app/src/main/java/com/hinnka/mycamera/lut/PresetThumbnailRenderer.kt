@@ -51,13 +51,9 @@ class PresetThumbnailRenderer(private val context: Context) {
             try {
                 if (input.professional) {
                     val engine = RawRenderingEngine.fromPersistedName(preset.rawRenderingEngine)
-                    val dcpId = preset.rawDcpIdForLens(input.lensId)
-                    val dcp = dcpId?.takeIf { engine == RawRenderingEngine.AdobeCurve }?.let { id ->
-                        requireNotNull(repository.getAvailableDcps().firstOrNull { it.id == id }) { "Missing preset DCP: $id" }
-                    }
                     val stock = preset.rawSpectralFilmStock ?: "kodak_portra_400"
                     val tone = input.tone.withEngineToneCurveFrom(preset.rawEngineToneCurve()).copy(
-                        useOppoMasterToneMap = preset.rawOppoMasterToneMap,
+                        useFilmToneMap = preset.rawFilmToneMap,
                         lumixPhotoStyle = LumixPhotoStyle.fromPersistedValue(preset.rawLumixPhotoStyle),
                         canonPictureStyle = CanonPictureStyle.fromPersistedValue(preset.rawCanonPictureStyle),
                         canonExposureCompensationEv = preset.rawCanonExposureCompensationEv,
@@ -65,10 +61,23 @@ class PresetThumbnailRenderer(private val context: Context) {
                         hncsColorMatchingEnabled = preset.rawHncsColorMatchingEnabled,
                         canonUseR5ColorMatrix = preset.rawCanonUseR5ColorMatrix,
                         leicaUseM9ColorMatrix = preset.rawLeicaUseM9ColorMatrix,
+                        oppoMasterVignetteEnabled = preset.rawOppoMasterVignetteEnabled,
                     ).normalized()
+                    val effectiveProfileId = DcpManager.resolveEffectiveProfileId(
+                        selectedProfileId = preset.rawDcpId,
+                        toneMappingParameters = tone,
+                    )
+                    val availableDcps = repository.getAvailableDcps()
+                    val dcp = effectiveProfileId?.takeIf { engine == RawRenderingEngine.Standard }?.let { id ->
+                        availableDcps.firstOrNull { it.id == id }
+                    }
+                    val calibrationDcp = preset.rawCalibrationDcpIdForLens(input.lensId)
+                        ?.takeIf { engine == RawRenderingEngine.Standard }
+                        ?.let { id -> availableDcps.firstOrNull { it.id == id } }
                     val settings = RawEnginePreviewSettings(
                         engine = engine,
                         dcp = dcp,
+                        calibrationDcp = calibrationDcp,
                         exposureEv = preset.rawExposureCompensation,
                         tone = tone,
                         hncsFilmCurve = HncsFilmCurveMode.fromPersistedValue(preset.rawHncsFilmCurveMode),

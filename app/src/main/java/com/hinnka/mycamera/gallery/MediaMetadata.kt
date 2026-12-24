@@ -9,6 +9,7 @@ import android.os.Build
 import androidx.exifinterface.media.ExifInterface
 import com.hinnka.mycamera.camera.AspectRatio
 import com.hinnka.mycamera.camera.RawBlackBorderCrop
+import com.hinnka.mycamera.frame.LocationAddress
 import com.hinnka.mycamera.lut.BaselineColorCorrectionTarget
 import com.hinnka.mycamera.ml.DepthModel
 import com.hinnka.mycamera.model.ColorRecipeParams
@@ -16,6 +17,7 @@ import com.hinnka.mycamera.processor.BokehStyle
 import com.hinnka.mycamera.hdr.HdrGainmapStrength
 import com.hinnka.mycamera.utils.PLog
 import com.hinnka.mycamera.raw.RawMetadata
+import com.hinnka.mycamera.raw.RawMgcTuningSnr
 import com.hinnka.mycamera.raw.HncsFilmCurveMode
 import com.hinnka.mycamera.raw.HncsRenderIntent
 import com.hinnka.mycamera.raw.HncsProfileManager
@@ -70,11 +72,12 @@ data class MediaMetadata(
     val rawWhitePointCorrection: Float? = null,
     val rawLensShadingCorrectionEnabled: Boolean? = null,
     val rawDcpId: String? = null,
+    val rawCalibrationDcpId: String? = null,
     val rawEmbeddedDngProfileId: String? = null,
     val rawHncsProfileId: String? = HncsProfileManager.DEFAULT_PROFILE_ID,
     val rawHncsRenderIntent: HncsRenderIntent = HncsRenderIntent.Standard,
     val rawHncsFilmCurveMode: HncsFilmCurveMode = HncsFilmCurveMode.Standard,
-    val rawRenderingEngine: RawRenderingEngine = RawRenderingEngine.AdobeCurve,
+    val rawRenderingEngine: RawRenderingEngine = RawRenderingEngine.Standard,
     val rawToneMappingParameters: RawToneMappingParameters = RawToneMappingParameters.DEFAULT,
     /** Professional-mode output magnification algorithm used for this capture. */
     val rawOutputUpscaleMode: RawOutputUpscaleMode = RawOutputUpscaleMode.DEFAULT,
@@ -92,6 +95,7 @@ data class MediaMetadata(
     val brand: String? = null,
     val dateTaken: Long? = null,
     val location: String? = null,
+    val resolvedLocationAddress: LocationAddress? = null,
     // GPS（可选）
     val latitude: Double? = null,
     val longitude: Double? = null,
@@ -245,7 +249,11 @@ data class MediaMetadata(
             exposureBias = raw.exposureBias,
             width = resolvedWidth.takeIf { it > 0 } ?: width,
             height = resolvedHeight.takeIf { it > 0 } ?: height,
-            rotation = resolvedRotation
+            rotation = resolvedRotation,
+            customProperties = RawMgcTuningSnr.writeEffectiveDenoiseSnr(
+                customProperties,
+                raw.mgcDenoiseTuningSnr,
+            ),
         )
     }
 
@@ -350,6 +358,7 @@ data class MediaMetadata(
                     rawWhitePointCorrection = if (obj.isNull("rawWhitePointCorrection")) null else obj.optDouble("rawWhitePointCorrection").toFloat(),
                     rawLensShadingCorrectionEnabled = if (obj.isNull("rawLensShadingCorrectionEnabled")) null else obj.optBoolean("rawLensShadingCorrectionEnabled"),
                     rawDcpId = if (obj.isNull("rawDcpId")) null else obj.optString("rawDcpId"),
+                    rawCalibrationDcpId = if (obj.isNull("rawCalibrationDcpId")) null else obj.optString("rawCalibrationDcpId"),
                     rawEmbeddedDngProfileId = if (obj.isNull("rawEmbeddedDngProfileId")) {
                         null
                     } else {
@@ -366,7 +375,7 @@ data class MediaMetadata(
                     ),
                     rawRenderingEngine = RawRenderingEngine.fromPersistedName(
                         if (obj.isNull("rawColorEngine")) null else obj.optString("rawColorEngine"),
-                        fallback = RawRenderingEngine.AdobeCurve
+                        fallback = RawRenderingEngine.Standard
                     ),
                     // Absent on older photos, which were all magnified with Lanczos-3.
                     rawOutputUpscaleMode = RawOutputUpscaleMode.fromName(
@@ -419,7 +428,8 @@ data class MediaMetadata(
                         hncsColorMatchingEnabled = obj.optBoolean("rawHncsColorMatchingEnabled", true),
                         canonUseR5ColorMatrix = obj.optBoolean("rawCanonUseR5ColorMatrix", false),
                         leicaUseM9ColorMatrix = obj.optBoolean("rawLeicaUseM9ColorMatrix", false),
-                        useOppoMasterToneMap = obj.optBoolean("rawOppoMasterToneMap", false),
+                        oppoMasterVignetteEnabled = obj.optBoolean("rawOppoMasterVignetteEnabled", true),
+                        useFilmToneMap = obj.optBoolean("rawFilmToneMap", false),
                         useGoogleLtm = rawExposureMode == RawAdaptiveExposureMode.GOOGLE_LTM,
                         useQualcommAdrc = rawExposureMode == RawAdaptiveExposureMode.QUALCOMM_ADRC ||
                             obj.optBoolean("rawQualcommAdrc", false),
