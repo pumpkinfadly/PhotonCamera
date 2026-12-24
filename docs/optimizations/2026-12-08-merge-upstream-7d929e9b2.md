@@ -129,3 +129,46 @@ Dampak:
   personal belum diport ke sana; legacy tetap default.
 - Versi tetap 178 / 1.29.3.2 (upstream tidak bump di batch ini).
 - Keduanya disalin ke `dist/`; belum di-install.
+
+---
+
+## Revisi 2026-12-25 — `d44c9fa3e` (1.29.5, 58 commit)
+
+**Commit:** merge `d44c9fa3e` ke `personal/optimize` (lihat `git log`)
+
+Upstream maju 58 commit (`3471754a4..d44c9fa3e`), tag `1.29.4` + `1.29.5`,
+versionCode **180** / **1.29.5**. 216 file, +22.567 / −8.519.
+
+**5 konflik, resolusi:**
+
+| File | Resolusi |
+|---|---|
+| `assets/luts/config.json` | tambah `log_restore_clog3` (C-Log3 Restore) di samping 4 cube kita; semua `isVip` tetap false |
+| `MainActivity.kt` | gabung `sampleMedia` (preview grid) + `isCurrentEntry` (upstream) |
+| `CameraScreen.kt` | import union: `EffectParams`/`toEffectParams` + `DcpInfo`/`DcpRole` |
+| `FilterManagementScreen.kt` | preview grid + `LaunchedEffect(pendingLutImportRequest?.id)` baru upstream (API import berubah dari `pendingLutImportUris` ke request ber-id) |
+| `GalleryViewModel.kt` | prefetch cache (`prefetchedLutRecipes`) dipertahankan di `loadEditLutRecipe`; `editLutRecipeSyncMutex` (tak terpakai lagi) dihapus |
+
+**Perubahan upstream besar:**
+- RAW: pensiun MGC Spatial merge → **Sabre tunggal** (`4ff81774e`), mode
+  RAW processing + Sabre Resolve demosaic + denoise non-destruktif, HNCS
+  color calibration, Adobe/Photon Film2 DCP profile, OPPO Master engine,
+  XMP tone curves, HDR+ bracket estimation, custom Camera2 session modes,
+  scalar gainmap + JPEG 4:4:4
+- Gallery: preset di Look tab, LUT recipe sheet, denoise curve editor,
+  vignette+bloom, photo resolution settings
+- Video: Canon Log 3 + Cinema Gamut; 10-bit HLG ditambah lalu **direvert**
+- M3: pill quick settings, corner viewfinder klasik
+- Fix: AWB restore validation, lock-screen camera privacy, external LUT
+  import intent, Live Photo rotation/audio
+
+**Build:** personal SUCCESS 5m 38s → **74.80 MB** (`com.hinnka.mycamera` /
+180 / 1.29.5). Upstream worktree di-reset ke `d44c9fa3e` + patch build-only,
+build SUCCESS 4m 36s → **75.42 MB** (`com.hinnka.mycamera.upstream` /
+180 / 1.29.5-upstream).
+
+**Icon pembeda (personal saja):** `values/ic_launcher_background.xml`
+`#252525` → `#142B29` (teal gelap), dan dua aksen oranye `#FF6B35` di
+`drawable/ic_launcher_foreground.xml` → `#2BD9C0` (teal terang). Upstream
+tetap abu gelap + oranye. Legacy `.webp` tidak disentuh (tidak dipakai
+minSdk 30+; adaptive `mipmap-anydpi-v26` yang aktif).
