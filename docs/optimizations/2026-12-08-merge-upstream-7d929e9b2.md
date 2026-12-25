@@ -176,6 +176,11 @@ minSdk 30+; adaptive `mipmap-anydpi-v26` yang aktif).
 **Nama pembeda (personal saja):** `app_name` → **"Photon P"** lewat flavor
 overlay `app/src/default/res/values*/strings.xml` (base + 13 locale:
 `values-de/es/fr/in/ja/ko/pt-rBR/ru/th/zh-rCN/zh-rHK/zh-rTW/b+zh+Hant`).
-File main tidak diubah → label upstream ("Photon Camera Upstream") tidak
-terpengaruh dan konflik merge dihindari. Hanya build flavor `default`
-(personal); flavor lain tetap "Photon Camera".
+File main tidak diubah → label upstream tidak terpengaruh dan konflik merge
+dihindari. Hanya build flavor `default` (personal); flavor lain tetap
+"Photon Camera".
+
+**Label upstream dipendekkan:** overlay worktree `upstream-build`
+(`app/src/default/res/values*/strings.xml`, untracked build-only) → **"Photon"**
+semua locale, agar tidak terpotong di bawah icon. Rebuild upstream SUCCESS
+1m 46s → 75.42 MB, terpasang.
