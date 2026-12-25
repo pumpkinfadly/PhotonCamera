@@ -172,3 +172,10 @@ build SUCCESS 4m 36s → **75.42 MB** (`com.hinnka.mycamera.upstream` /
 `drawable/ic_launcher_foreground.xml` → `#2BD9C0` (teal terang). Upstream
 tetap abu gelap + oranye. Legacy `.webp` tidak disentuh (tidak dipakai
 minSdk 30+; adaptive `mipmap-anydpi-v26` yang aktif).
+
+**Nama pembeda (personal saja):** `app_name` → **"Photon P"** lewat flavor
+overlay `app/src/default/res/values*/strings.xml` (base + 13 locale:
+`values-de/es/fr/in/ja/ko/pt-rBR/ru/th/zh-rCN/zh-rHK/zh-rTW/b+zh+Hant`).
+File main tidak diubah → label upstream ("Photon Camera Upstream") tidak
+terpengaruh dan konflik merge dihindari. Hanya build flavor `default`
+(personal); flavor lain tetap "Photon Camera".

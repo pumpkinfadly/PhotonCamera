@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Build personal: label launcher dibedakan dari build upstream. -->
+    <string name="app_name">Photon P</string>
+</resources>
